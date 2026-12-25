@@ -9,26 +9,24 @@
 
 namespace minicomm {
 
-struct PeerTable {
-  void* data[kMaxRanks];
-  void* ctrl[kMaxRanks];
-  std::size_t data_bytes;
-  std::size_t ctrl_bytes;
-  std::size_t data_alloc_bytes;
-  std::size_t ctrl_alloc_bytes;
+inline constexpr int kMaxBuffers = 16;
+
+struct PeerBufferView {
+  void* ptrs[kMaxRanks];
+  std::size_t bytes;
+  std::size_t alloc_bytes;
   int rank;
   int world_size;
   int device_id;
 };
 
-static_assert(std::is_trivially_copyable_v<PeerTable>, "PeerTable must be trivially copyable POD");
+static_assert(std::is_trivially_copyable_v<PeerBufferView>,
+              "PeerBufferView must be trivially copyable POD");
 
 struct ResourceConfig {
   int rank = 0;
   int world_size = 1;
   int device_id = 0;
-  std::size_t data_bytes = 0;
-  std::size_t ctrl_bytes = 0;
   std::string uds_path;
   int timeout_ms = 10000;
 };
@@ -44,18 +42,42 @@ class CommResources {
   CommResources& operator=(CommResources&&) = delete;
 
   void init(const ResourceConfig& cfg);
+  int alloc_buffer(std::size_t bytes);
+  int register_buffer(void* local_ptr, std::size_t bytes);
+  PeerBufferView buffer_view(int buf_id) const noexcept;
+  void freeze();
+  void barrier();
   void destroy() noexcept;
 
-  PeerTable view() const noexcept { return table_; }
-  void barrier();
   bool is_initialized() const noexcept { return initialized_; }
+  bool is_frozen() const noexcept { return frozen_; }
+  int num_buffers() const noexcept { return num_buffers_; }
 
  private:
+  enum class BufferKind : std::uint32_t {
+    None = 0,
+    OwnedVmm = 1,
+    ExtVmm = 2,
+    ExtCudaIpc = 3,
+  };
+
+  struct BufferSlot {
+    BufferKind kind = BufferKind::None;
+    PeerBufferView view{};
+    void* peer_base[kMaxRanks]{};
+    std::size_t peer_alloc_bytes[kMaxRanks]{};
+    std::uint64_t handles[kMaxRanks]{};
+  };
+
   Bootstrap bootstrap_;
-  PeerTable table_{};
-  std::uint64_t data_handles_[kMaxRanks];
-  std::uint64_t ctrl_handles_[kMaxRanks];
+  BufferSlot buffers_[kMaxBuffers]{};
+  int rank_ = 0;
+  int world_size_ = 0;
+  int device_id_ = 0;
+  std::size_t gran_ = 0;
+  int num_buffers_ = 0;
   bool initialized_ = false;
+  bool frozen_ = false;
 };
 
 struct WrapStats {
