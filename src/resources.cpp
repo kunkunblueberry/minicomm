@@ -407,7 +407,7 @@ int CommResources::register_buffer(void* local_ptr, std::size_t bytes) {
   }
 
   slot.view.bytes = bytes;
-  slot.view.alloc_bytes = base_size;
+  slot.view.alloc_bytes = bytes;
   slot.view.rank = rank_;
   slot.view.world_size = world_size_;
   slot.view.device_id = device_id_;
@@ -441,8 +441,12 @@ void CommResources::barrier() {
 
 void CommResources::destroy() noexcept {
   if (!initialized_) return;
+  const bool was_frozen = frozen_;
   initialized_ = false;
   frozen_ = false;
+  if (was_frozen) {
+    g_runtime_gate.frozen.store(false, std::memory_order_release);
+  }
 
   if (bootstrap_.is_open()) bootstrap_.barrier();
 

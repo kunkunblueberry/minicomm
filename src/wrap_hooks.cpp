@@ -13,6 +13,12 @@ cudaError_t __wrap_cudaMalloc(void** devPtr, size_t size) {
   return __real_cudaMalloc(devPtr, size);
 }
 
+cudaError_t __real_cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream);
+cudaError_t __wrap_cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream) {
+  minicomm_on_wrapped_call(0, "cudaMallocAsync");
+  return __real_cudaMallocAsync(devPtr, size, hStream);
+}
+
 cudaError_t __real_cudaHostAlloc(void** pHost, size_t size, unsigned int flags);
 cudaError_t __wrap_cudaHostAlloc(void** pHost, size_t size, unsigned int flags) {
   minicomm_on_wrapped_call(0, "cudaHostAlloc");
@@ -23,6 +29,12 @@ cudaError_t __real_cudaFree(void* devPtr);
 cudaError_t __wrap_cudaFree(void* devPtr) {
   minicomm_on_wrapped_call(1, "cudaFree");
   return __real_cudaFree(devPtr);
+}
+
+cudaError_t __real_cudaFreeAsync(void* devPtr, cudaStream_t hStream);
+cudaError_t __wrap_cudaFreeAsync(void* devPtr, cudaStream_t hStream) {
+  minicomm_on_wrapped_call(1, "cudaFreeAsync");
+  return __real_cudaFreeAsync(devPtr, hStream);
 }
 
 CUresult __real_cuMemAlloc_v2(CUdeviceptr* dptr, size_t bytesize);
@@ -83,6 +95,16 @@ cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t count, cud
   return __real_cudaMemcpyAsync(dst, src, count, kind, stream);
 }
 
+cudaError_t __real_cudaMemcpyAsync_ptsz(void* dst, const void* src, size_t count,
+                                        cudaMemcpyKind kind, cudaStream_t stream);
+cudaError_t __wrap_cudaMemcpyAsync_ptsz(void* dst, const void* src, size_t count,
+                                        cudaMemcpyKind kind, cudaStream_t stream) {
+  if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDefault) {
+    minicomm_on_wrapped_call(5, "cudaMemcpyAsync_ptsz(D2H)");
+  }
+  return __real_cudaMemcpyAsync_ptsz(dst, src, count, kind, stream);
+}
+
 cudaError_t __real_cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch,
                                      size_t width, size_t height, cudaMemcpyKind kind,
                                      cudaStream_t stream);
@@ -93,6 +115,18 @@ cudaError_t __wrap_cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, 
     minicomm_on_wrapped_call(5, "cudaMemcpy2DAsync(D2H)");
   }
   return __real_cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+}
+
+cudaError_t __real_cudaMemcpy2DAsync_ptsz(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                          size_t width, size_t height, cudaMemcpyKind kind,
+                                          cudaStream_t stream);
+cudaError_t __wrap_cudaMemcpy2DAsync_ptsz(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                          size_t width, size_t height, cudaMemcpyKind kind,
+                                          cudaStream_t stream) {
+  if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDefault) {
+    minicomm_on_wrapped_call(5, "cudaMemcpy2DAsync_ptsz(D2H)");
+  }
+  return __real_cudaMemcpy2DAsync_ptsz(dst, dpitch, src, spitch, width, height, kind, stream);
 }
 
 cudaError_t __real_cudaMemset(void* devPtr, int value, size_t count);

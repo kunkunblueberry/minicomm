@@ -86,13 +86,11 @@ U_RULES = [
     (
         "sync-copy",
         set(),
-        ("cuMemcpy",),
+        ("cuMemcpy", "cudaMemcpy2DAsync", "cudaMemcpy3DAsync"),
         {
             "cudaMemcpy",
             "cudaMemcpy2D",
-            "cudaMemcpy2DAsync",
             "cudaMemcpy3D",
-            "cudaMemcpy3DAsync",
             "cudaMemcpyToSymbol",
             "cudaMemcpyFromSymbol",
         },

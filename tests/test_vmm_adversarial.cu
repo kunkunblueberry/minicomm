@@ -511,6 +511,17 @@ void trigger_wrap_cuda_malloc() {
   (void)cudaMalloc(&p, 64);
 }
 
+void trigger_wrap_cuda_malloc_async() {
+  minicomm::freeze_runtime();
+  void* p = nullptr;
+  (void)cudaMallocAsync(&p, 64, nullptr);
+}
+
+void trigger_wrap_cuda_free_async() {
+  minicomm::freeze_runtime();
+  (void)cudaFreeAsync(nullptr, nullptr);
+}
+
 void trigger_wrap_cuda_host_alloc() {
   minicomm::freeze_runtime();
   void* p = nullptr;
@@ -691,9 +702,49 @@ void trigger_exceed_max_buffers() {
   (void)res.alloc_buffer(4096);
 }
 
+int test_frozen_destructor_without_reset() {
+  const pid_t pid = ::fork();
+  if (pid < 0) return 1;
+  if (pid == 0) {
+    void* ext_raw = nullptr;
+    if (cudaMalloc(&ext_raw, 8192) != cudaSuccess) _exit(10);
+    {
+      minicomm::ResourceConfig cfg{0, 1, 0, "", 1500};
+      minicomm::CommResources res;
+      res.init(cfg);
+      const int owned_id = res.alloc_buffer(4096);
+      const int ext_id =
+          res.register_buffer(static_cast<std::uint8_t*>(ext_raw) + 4096, 4096);
+      const minicomm::PeerBufferView owned_v = res.buffer_view(owned_id);
+      const minicomm::PeerBufferView ext_v = res.buffer_view(ext_id);
+      if (owned_v.bytes != 4096 || ext_v.bytes != 4096 || ext_v.alloc_bytes != 4096) {
+        _exit(11);
+      }
+      res.freeze();
+      if (!res.is_frozen() || !minicomm::is_runtime_frozen()) _exit(12);
+      // Controlled destructor teardown while frozen WITHOUT calling reset_runtime_freeze_for_test().
+    }
+    if (minicomm::is_runtime_frozen()) _exit(13);
+    if (cudaFree(ext_raw) != cudaSuccess) _exit(14);
+    _exit(0);
+  }
+  int st = 0;
+  if (!wait_pid_timeout(pid, 5000, &st) || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    std::fprintf(stderr, "[adv] frozen_destructor_without_reset FAILED (status=0x%x)\n", st);
+    return 1;
+  }
+  std::printf("[adv] frozen_destructor_without_reset + ext_view.alloc_bytes==slice_bytes PASS\n");
+  std::fflush(stdout);
+  return 0;
+}
+
 int test_wrap_death_suite() {
   int fails = 0;
   fails += expect_sigabrt("wrap_cudaMalloc", trigger_wrap_cuda_malloc, "cudaMalloc");
+  fails += expect_sigabrt("wrap_cudaMallocAsync", trigger_wrap_cuda_malloc_async,
+                          "cudaMallocAsync");
+  fails += expect_sigabrt("wrap_cudaFreeAsync", trigger_wrap_cuda_free_async, "cudaFreeAsync");
+  fails += test_frozen_destructor_without_reset();
   fails += expect_sigabrt("wrap_cudaHostAlloc", trigger_wrap_cuda_host_alloc, "cudaHostAlloc");
   fails += expect_sigabrt("wrap_cuMemAlloc_v2", trigger_wrap_cu_mem_alloc_v2, "cuMemAlloc_v2");
   fails += expect_sigabrt("wrap_cuMemFree_v2", trigger_wrap_cu_mem_free_v2, "cuMemFree_v2");
