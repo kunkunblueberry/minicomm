@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -66,27 +65,12 @@ struct WrapStats {
   std::uint64_t cu_mem_map_calls = 0;
   std::uint64_t cuda_memcpy_calls = 0;
   std::uint64_t cuda_memcpy_async_d2h_calls = 0;
+  std::uint64_t cuda_memset_calls = 0;
   std::uint64_t cuda_stream_sync_calls = 0;
   std::uint64_t cuda_device_sync_calls = 0;
   std::uint64_t socket_calls = 0;
   std::uint64_t pthread_create_calls = 0;
 };
-
-struct RuntimeGate {
-  std::atomic<bool> frozen{false};
-  std::atomic<std::uint64_t> cuda_malloc_calls{0};
-  std::atomic<std::uint64_t> cuda_free_calls{0};
-  std::atomic<std::uint64_t> cu_mem_create_calls{0};
-  std::atomic<std::uint64_t> cu_mem_map_calls{0};
-  std::atomic<std::uint64_t> cuda_memcpy_calls{0};
-  std::atomic<std::uint64_t> cuda_memcpy_async_d2h_calls{0};
-  std::atomic<std::uint64_t> cuda_stream_sync_calls{0};
-  std::atomic<std::uint64_t> cuda_device_sync_calls{0};
-  std::atomic<std::uint64_t> socket_calls{0};
-  std::atomic<std::uint64_t> pthread_create_calls{0};
-};
-
-extern RuntimeGate g_runtime_gate;
 
 void freeze_runtime() noexcept;
 bool is_runtime_frozen() noexcept;

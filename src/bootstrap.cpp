@@ -2,6 +2,7 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -63,9 +64,9 @@ void send_exact(int fd, const void* buf, std::size_t n, TimePoint deadline, cons
   std::size_t sent = 0;
   while (sent < n) {
     wait_fd(fd, POLLOUT, deadline, op);
-    const ssize_t rc = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+    const ssize_t rc = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       fail_loud(op, "send() failed", errno);
     }
     if (rc == 0) fail_loud(op, "send() returned 0 (peer closed)");
@@ -78,9 +79,9 @@ void recv_exact(int fd, void* buf, std::size_t n, TimePoint deadline, const char
   std::size_t got = 0;
   while (got < n) {
     wait_fd(fd, POLLIN, deadline, op);
-    const ssize_t rc = ::recv(fd, p + got, n - got, 0);
+    const ssize_t rc = ::recv(fd, p + got, n - got, MSG_DONTWAIT);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       fail_loud(op, "recv() failed", errno);
     }
     if (rc == 0) fail_loud(op, "recv() EOF (peer disconnected)");
@@ -116,9 +117,9 @@ void send_fds_msg(int sock_fd, const int* fds, int count, TimePoint deadline) {
 
   for (;;) {
     wait_fd(sock_fd, POLLOUT, deadline, "send_fds_msg");
-    const ssize_t rc = ::sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+    const ssize_t rc = ::sendmsg(sock_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       fail_loud("send_fds_msg", "sendmsg() failed", errno);
     }
     if (rc != static_cast<ssize_t>(sizeof(payload))) {
@@ -151,9 +152,9 @@ void recv_fds_msg(int sock_fd, int* out_fds, int expected_count, TimePoint deadl
   ssize_t rc = 0;
   for (;;) {
     wait_fd(sock_fd, POLLIN, deadline, "recv_fds_msg");
-    rc = ::recvmsg(sock_fd, &msg, 0);
+    rc = ::recvmsg(sock_fd, &msg, MSG_DONTWAIT);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       fail_loud("recv_fds_msg", "recvmsg() failed", errno);
     }
     break;
@@ -230,19 +231,23 @@ void Bootstrap::init(int rank, int world_size, const std::string& uds_path, int 
   const TimePoint deadline = Clock::now() + std::chrono::milliseconds(timeout_ms_);
 
   if (rank == 0) {
-    if (::unlink(uds_path.c_str()) != 0 && errno != ENOENT) {
-      fail_loud("init", "unlink() stale uds_path failed", errno);
-    }
-    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (listen_fd_ < 0) fail_loud("init", "socket() failed", errno);
     if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-      fail_loud("init", "bind() failed", errno);
+      fail_loud("init", "bind() failed (uds_path already exists or invalid)", errno);
     }
+    struct stat st{};
+    if (::lstat(uds_path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) {
+      fail_loud("init", "lstat() after bind failed", errno);
+    }
+    uds_dev_ = static_cast<std::uint64_t>(st.st_dev);
+    uds_ino_ = static_cast<std::uint64_t>(st.st_ino);
     owns_uds_path_ = true;
     if (::listen(listen_fd_, kMaxRanks) != 0) {
       fail_loud("init", "listen() failed", errno);
     }
 
+    const uid_t my_uid = ::geteuid();
     for (int i = 1; i < world_size; ++i) {
       wait_fd(listen_fd_, POLLIN, deadline, "accept");
       int fd = -1;
@@ -250,7 +255,18 @@ void Bootstrap::init(int rank, int world_size, const std::string& uds_path, int 
         fd = ::accept(listen_fd_, nullptr, nullptr);
         if (fd >= 0) break;
         if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          wait_fd(listen_fd_, POLLIN, deadline, "accept");
+          continue;
+        }
         fail_loud("init", "accept() failed", errno);
+      }
+      ucred cred{};
+      socklen_t cred_len = sizeof(cred);
+      if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+          cred.uid != my_uid) {
+        ::close(fd);
+        fail_loud("init", "SO_PEERCRED uid mismatch on accepted UDS peer");
       }
       std::int32_t peer_rank = -1;
       recv_exact(fd, &peer_rank, sizeof(peer_rank), deadline, "handshake_rank");
@@ -271,12 +287,19 @@ void Bootstrap::init(int rank, int world_size, const std::string& uds_path, int 
   } else {
     int fd = -1;
     for (;;) {
-      fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
       if (fd < 0) fail_loud("init", "socket() failed", errno);
+      int err = 0;
       if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
         break;
       }
-      const int err = errno;
+      err = errno;
+      if (err == EINPROGRESS) {
+        wait_fd(fd, POLLOUT, deadline, "connect");
+        socklen_t len = sizeof(err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
+        if (err == 0) break;
+      }
       ::close(fd);
       fd = -1;
       if (err != ENOENT && err != ECONNREFUSED && err != EAGAIN && err != EINTR) {
@@ -309,8 +332,15 @@ void Bootstrap::close() noexcept {
     listen_fd_ = -1;
   }
   if (owns_uds_path_) {
-    ::unlink(uds_path_.c_str());
+    struct stat st{};
+    if (::lstat(uds_path_.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
+        static_cast<std::uint64_t>(st.st_dev) == uds_dev_ &&
+        static_cast<std::uint64_t>(st.st_ino) == uds_ino_) {
+      ::unlink(uds_path_.c_str());
+    }
     owns_uds_path_ = false;
+    uds_dev_ = 0;
+    uds_ino_ = 0;
   }
   open_ = false;
 }

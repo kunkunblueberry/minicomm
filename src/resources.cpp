@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +18,45 @@ static_assert(sizeof(CUdeviceptr) == sizeof(std::uint64_t), "CUdeviceptr must be
 static_assert(sizeof(CUmemGenericAllocationHandle) == sizeof(std::uint64_t),
               "CUmemGenericAllocationHandle must be 64-bit");
 
-RuntimeGate g_runtime_gate{};
+struct RuntimeGate {
+  std::atomic<bool> frozen{false};
+  std::atomic<std::uint64_t> cuda_malloc_calls{0};
+  std::atomic<std::uint64_t> cuda_free_calls{0};
+  std::atomic<std::uint64_t> cu_mem_create_calls{0};
+  std::atomic<std::uint64_t> cu_mem_map_calls{0};
+  std::atomic<std::uint64_t> cuda_memcpy_calls{0};
+  std::atomic<std::uint64_t> cuda_memcpy_async_d2h_calls{0};
+  std::atomic<std::uint64_t> cuda_memset_calls{0};
+  std::atomic<std::uint64_t> cuda_stream_sync_calls{0};
+  std::atomic<std::uint64_t> cuda_device_sync_calls{0};
+  std::atomic<std::uint64_t> socket_calls{0};
+  std::atomic<std::uint64_t> pthread_create_calls{0};
+};
+
+static RuntimeGate g_runtime_gate{};
+
+extern "C" void minicomm_on_wrapped_call(int kind, const char* fn_name) noexcept {
+  switch (kind) {
+    case 0: g_runtime_gate.cuda_malloc_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 1: g_runtime_gate.cuda_free_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 2: g_runtime_gate.cu_mem_create_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 3: g_runtime_gate.cu_mem_map_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 4: g_runtime_gate.cuda_memcpy_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 5: g_runtime_gate.cuda_memcpy_async_d2h_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 6: g_runtime_gate.cuda_memset_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 7: g_runtime_gate.cuda_stream_sync_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 8: g_runtime_gate.cuda_device_sync_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 9: g_runtime_gate.socket_calls.fetch_add(1, std::memory_order_relaxed); break;
+    case 10: g_runtime_gate.pthread_create_calls.fetch_add(1, std::memory_order_relaxed); break;
+    default: break;
+  }
+  if (g_runtime_gate.frozen.load(std::memory_order_acquire)) {
+    std::fprintf(stderr, "[minicomm][iron-cage] FATAL: %s called after freeze_runtime()\n",
+                 fn_name);
+    std::fflush(stderr);
+    std::abort();
+  }
+}
 
 void freeze_runtime() noexcept {
   g_runtime_gate.frozen.store(true, std::memory_order_release);
@@ -40,6 +79,7 @@ WrapStats wrap_stats() noexcept {
   s.cuda_memcpy_calls = g_runtime_gate.cuda_memcpy_calls.load(std::memory_order_relaxed);
   s.cuda_memcpy_async_d2h_calls =
       g_runtime_gate.cuda_memcpy_async_d2h_calls.load(std::memory_order_relaxed);
+  s.cuda_memset_calls = g_runtime_gate.cuda_memset_calls.load(std::memory_order_relaxed);
   s.cuda_stream_sync_calls = g_runtime_gate.cuda_stream_sync_calls.load(std::memory_order_relaxed);
   s.cuda_device_sync_calls = g_runtime_gate.cuda_device_sync_calls.load(std::memory_order_relaxed);
   s.socket_calls = g_runtime_gate.socket_calls.load(std::memory_order_relaxed);
@@ -228,35 +268,15 @@ void CommResources::init(const ResourceConfig& cfg) {
   prop.location.id = cfg.device_id;
   prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
+  // Initialize bootstrap BEFORE any local VMM allocation so bad_alloc/handshake errors never leak GPU memory.
+  bootstrap_.init(cfg.rank, cfg.world_size, cfg.uds_path, cfg.timeout_ms);
+
   std::size_t gran = 0;
   check_cu(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
            "cuMemGetAllocationGranularity");
 
   const std::size_t data_alloc_bytes = align_up(cfg.data_bytes, gran);
   const std::size_t ctrl_alloc_bytes = align_up(cfg.ctrl_bytes, gran);
-
-  std::uint64_t local_data_va = 0;
-  std::uint64_t local_ctrl_va = 0;
-  alloc_and_map_local(data_alloc_bytes, gran, prop, cfg.device_id,
-                      &data_handles_[cfg.rank], &local_data_va);
-  alloc_and_map_local(ctrl_alloc_bytes, gran, prop, cfg.device_id,
-                      &ctrl_handles_[cfg.rank], &local_ctrl_va);
-  table_ = PeerTable{};
-  table_.data[cfg.rank] = reinterpret_cast<void*>(local_data_va);
-  table_.ctrl[cfg.rank] = reinterpret_cast<void*>(local_ctrl_va);
-  check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(zero-init)");
-
-  int local_fds[2] = {-1, -1};
-  check_cu(cuMemExportToShareableHandle(
-               &local_fds[0],
-               static_cast<CUmemGenericAllocationHandle>(data_handles_[cfg.rank]),
-               CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
-           "cuMemExportToShareableHandle(data)");
-  check_cu(cuMemExportToShareableHandle(
-               &local_fds[1],
-               static_cast<CUmemGenericAllocationHandle>(ctrl_handles_[cfg.rank]),
-               CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
-           "cuMemExportToShareableHandle(ctrl)");
 
   cudaDeviceProp dev_prop{};
   check_cuda(cudaGetDeviceProperties(&dev_prop, cfg.device_id), "cudaGetDeviceProperties");
@@ -273,21 +293,9 @@ void CommResources::init(const ResourceConfig& cfg) {
   my_meta.data_alloc_bytes = data_alloc_bytes;
   my_meta.ctrl_alloc_bytes = ctrl_alloc_bytes;
 
-  bootstrap_.init(cfg.rank, cfg.world_size, cfg.uds_path, cfg.timeout_ms);
-
+  // Exchange & validate ALL metadata, unique UUIDs, and bidirectional P2P BEFORE allocating/exporting FDs!
   PeerMeta all_meta[kMaxRanks]{};
   bootstrap_.allgather(&my_meta, all_meta, sizeof(PeerMeta));
-
-  int recv_fds[kMaxRanks * 2];
-  for (int i = 0; i < kMaxRanks * 2; ++i) recv_fds[i] = -1;
-  bootstrap_.allgather_fds(local_fds, 2, recv_fds);
-
-  ::close(local_fds[0]);
-  ::close(local_fds[1]);
-  ::close(recv_fds[cfg.rank * 2 + 0]);
-  ::close(recv_fds[cfg.rank * 2 + 1]);
-  recv_fds[cfg.rank * 2 + 0] = -1;
-  recv_fds[cfg.rank * 2 + 1] = -1;
 
   for (int r = 0; r < cfg.world_size; ++r) {
     const PeerMeta& m = all_meta[r];
@@ -324,6 +332,40 @@ void CommResources::init(const ResourceConfig& cfg) {
       fail_loud("init", "bidirectional P2P access not supported between peers");
     }
   }
+
+  std::uint64_t local_data_va = 0;
+  std::uint64_t local_ctrl_va = 0;
+  alloc_and_map_local(data_alloc_bytes, gran, prop, cfg.device_id,
+                      &data_handles_[cfg.rank], &local_data_va);
+  alloc_and_map_local(ctrl_alloc_bytes, gran, prop, cfg.device_id,
+                      &ctrl_handles_[cfg.rank], &local_ctrl_va);
+  table_ = PeerTable{};
+  table_.data[cfg.rank] = reinterpret_cast<void*>(local_data_va);
+  table_.ctrl[cfg.rank] = reinterpret_cast<void*>(local_ctrl_va);
+  check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(zero-init)");
+
+  int local_fds[2] = {-1, -1};
+  check_cu(cuMemExportToShareableHandle(
+               &local_fds[0],
+               static_cast<CUmemGenericAllocationHandle>(data_handles_[cfg.rank]),
+               CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
+           "cuMemExportToShareableHandle(data)");
+  check_cu(cuMemExportToShareableHandle(
+               &local_fds[1],
+               static_cast<CUmemGenericAllocationHandle>(ctrl_handles_[cfg.rank]),
+               CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
+           "cuMemExportToShareableHandle(ctrl)");
+
+  int recv_fds[kMaxRanks * 2];
+  for (int i = 0; i < kMaxRanks * 2; ++i) recv_fds[i] = -1;
+  bootstrap_.allgather_fds(local_fds, 2, recv_fds);
+
+  ::close(local_fds[0]);
+  ::close(local_fds[1]);
+  ::close(recv_fds[cfg.rank * 2 + 0]);
+  ::close(recv_fds[cfg.rank * 2 + 1]);
+  recv_fds[cfg.rank * 2 + 0] = -1;
+  recv_fds[cfg.rank * 2 + 1] = -1;
 
   for (int r = 0; r < cfg.world_size; ++r) {
     if (r == cfg.rank) continue;

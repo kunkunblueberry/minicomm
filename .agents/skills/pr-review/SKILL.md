@@ -7,6 +7,8 @@ description: "无状态两路并行 PR 审查：一路查正确性/CUDA 内存�
 
 在全新只读上下文中审阅分支或 PR diff，产出报告后即丢弃。默认不改文件、不发评论、不合并。
 
+**强制跨模型原则**：不得只用与写码相同的模型自审；每个 PR 合入前必须至少由一个**异构模型**（如 `codex` / `gpt-6.3-astra`）独立审查 `git diff origin/main...HEAD`。审查修复后必须重新完整执行实机测试与 `memcheck`；若出现 P0 阻断或生产改动 > 300 行，必须送回异构模型二审放行。
+
 ## 第一步：锁定 Diff 与实机门槛
 
 1. 锁定 `git diff origin/main...HEAD` 与 `git log origin/main..HEAD --oneline`。

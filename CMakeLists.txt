@@ -59,7 +59,10 @@ target_link_options(minicomm_wrap_hooks INTERFACE
   "LINKER:--wrap=cuMemMap"
   "LINKER:--wrap=cudaMemcpy"
   "LINKER:--wrap=cudaMemcpyAsync"
+  "LINKER:--wrap=cudaMemcpy2DAsync"
+  "LINKER:--wrap=cudaMemset"
   "LINKER:--wrap=cudaStreamSynchronize"
+  "LINKER:--wrap=cudaEventSynchronize"
   "LINKER:--wrap=cudaDeviceSynchronize"
   "LINKER:--wrap=socket"
   "LINKER:--wrap=pthread_create")

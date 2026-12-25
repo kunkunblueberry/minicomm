@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace minicomm {
@@ -36,6 +37,8 @@ class Bootstrap {
   int listen_fd_ = -1;
   int peer_fds_[kMaxRanks];
   std::string uds_path_;
+  std::uint64_t uds_dev_ = 0;
+  std::uint64_t uds_ino_ = 0;
   bool owns_uds_path_ = false;
   bool open_ = false;
 };

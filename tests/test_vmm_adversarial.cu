@@ -131,15 +131,24 @@ void run_all_pairs_once(minicomm::CommResources& res, cudaStream_t stream, int* 
 
   res.barrier();
 
-  if (check_freeze) minicomm::freeze_runtime();
+  const minicomm::WrapStats before = minicomm::wrap_stats();
+  if (check_freeze) {
+    minicomm::freeze_runtime();
+    if (!minicomm::is_runtime_frozen()) std::exit(12);
+  }
   all_pairs_write_kernel<<<4, 256, 0, stream>>>(pt);
   const cudaError_t launch_err = cudaGetLastError();
+  const minicomm::WrapStats after = minicomm::wrap_stats();
   if (check_freeze) minicomm::reset_runtime_freeze_for_test();
 
   if (launch_err != cudaSuccess) {
     std::fprintf(stderr, "rank %d: write kernel launch failed: %s\n",
                  pt.rank, cudaGetErrorString(launch_err));
     std::exit(11);
+  }
+  if (check_freeze && std::memcmp(&before, &after, sizeof(before)) != 0) {
+    std::fprintf(stderr, "rank %d: wrap_stats changed during frozen kernel launch\n", pt.rank);
+    std::exit(12);
   }
 
   if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(13);
@@ -388,6 +397,20 @@ void trigger_wrap_cuda_memcpy_async_d2h() {
   (void)cudaMemcpyAsync(&y, &x, sizeof(int), cudaMemcpyDeviceToHost, nullptr);
 }
 
+void trigger_wrap_cuda_memcpy2d_async_d2h() {
+  minicomm::freeze_runtime();
+  int x = 0;
+  int y = 0;
+  (void)cudaMemcpy2DAsync(&y, sizeof(int), &x, sizeof(int), sizeof(int), 1,
+                          cudaMemcpyDeviceToHost, nullptr);
+}
+
+void trigger_wrap_cuda_memset() {
+  minicomm::freeze_runtime();
+  int x = 0;
+  (void)cudaMemset(&x, 0, sizeof(int));
+}
+
 void trigger_wrap_cuda_stream_sync() {
   minicomm::freeze_runtime();
   (void)cudaStreamSynchronize(nullptr);
@@ -405,10 +428,59 @@ int test_wrap_death_suite() {
   fails += expect_sigabrt("wrap_cudaMemcpy", trigger_wrap_cuda_memcpy, "cudaMemcpy");
   fails += expect_sigabrt("wrap_cudaMemcpyAsync_D2H", trigger_wrap_cuda_memcpy_async_d2h,
                           "cudaMemcpyAsync(D2H)");
+  fails += expect_sigabrt("wrap_cudaMemcpy2DAsync_D2H", trigger_wrap_cuda_memcpy2d_async_d2h,
+                          "cudaMemcpy2DAsync(D2H)");
+  fails += expect_sigabrt("wrap_cudaMemset", trigger_wrap_cuda_memset, "cudaMemset");
   fails += expect_sigabrt("wrap_cudaStreamSynchronize", trigger_wrap_cuda_stream_sync,
                           "cudaStreamSynchronize");
   fails += expect_sigabrt("wrap_socket", trigger_wrap_socket, "socket");
   return fails;
+}
+
+int test_fault_existing_file_preserved() {
+  const std::string path =
+      "/tmp/minicomm_adv_existing_" + std::to_string(static_cast<long>(::getpid())) + ".dat";
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return 1;
+  std::fwrite("KEEP", 1, 4, f);
+  std::fclose(f);
+
+  int err_pipe[2]{-1, -1};
+  if (::pipe(err_pipe) != 0) {
+    ::unlink(path.c_str());
+    return 1;
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) return 1;
+  if (pid == 0) {
+    ::close(err_pipe[0]);
+    ::dup2(err_pipe[1], STDERR_FILENO);
+    ::close(err_pipe[1]);
+    minicomm::Bootstrap bs;
+    bs.init(0, 2, path, 1500);
+    _exit(0);
+  }
+  ::close(err_pipe[1]);
+  int st = 0;
+  const bool done = wait_pid_timeout(pid, 5000, &st);
+  const std::string err = drain_fd(err_pipe[0]);
+
+  char buf[8]{};
+  FILE* f2 = std::fopen(path.c_str(), "rb");
+  const bool preserved = (f2 != nullptr && std::fread(buf, 1, 4, f2) == 4 &&
+                          std::memcmp(buf, "KEEP", 4) == 0);
+  if (f2) std::fclose(f2);
+  ::unlink(path.c_str());
+
+  if (!done || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT || !preserved ||
+      err.find("bind() failed") == std::string::npos) {
+    std::fprintf(stderr, "[adv] fault_existing_file_preserved FAILED (preserved=%d, stderr=%s)\n",
+                 preserved ? 1 : 0, err.c_str());
+    return 1;
+  }
+  std::printf("[adv] fault_existing_file_preserved PASS (SIGABRT, file intact)\n");
+  std::fflush(stdout);
+  return 0;
 }
 
 int run_2rank_init_abort(const char* name, int dev0, int dev1, std::size_t bytes0,
@@ -560,6 +632,7 @@ int main(int argc, char** argv) {
                                     "buffer size mismatch");
     }
     fails += test_fault_peer_early_crash();
+    fails += test_fault_existing_file_preserved();
   }
 
   return fails == 0 ? 0 : 1;
