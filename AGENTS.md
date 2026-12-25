@@ -27,7 +27,8 @@
 
 ## 4. 隔离工作流与实机环境
 
-- **主控与子 Agent 分工**：主对话负责讨论、规划、决策与合并；写码、**独立写测试**、无状态两路审 PR 交由互不共享聊天历史的独立子 Agent，凭半页任务简报交接。
+- **主控与子 Agent 分工**：主对话负责讨论、规划、决策与合并；写码、**独立写测试**、**异构模型独立审 PR** 拆成互不共享聊天历史的独立会话，凭半页任务简报交接。
+  - **跨模型审查硬约束**：每个 PR 在编码与独立测试通过后，**必须调用与写码不同的模型**（如 `codex` / `gpt-6.3-astra`）做完全独立的只读 PR 审查；审查修复代码后**必须重新跑通全量实机测试与 `memcheck`**；若审查报出 P0 阻断或生产代码改动 > 300 行，必须送回异构模型二审放行后方可合并。
 - **5 个角色 Skill**（`.agents/skills/`）：`arch-review`（写码前架构审阅）、`independent-test`（独立测试裁判）、`pr-review`（无状态两路审 PR）、`cuda-hillclimb`（单假设性能爬山）、`root-cause-harden`（根因与 4 级硬化）。
 - **实机验证主机（`lyx` / `lyg2122`）**：8×NVIDIA A100-SXM4-80GB（全互联 NV12 NVSwitch）、CUDA 12.4（`/usr/local/cuda-12.4/bin/nvcc`、`compute-sanitizer`、`nsys`）、`/usr/include/nccl.h`、远程工作目录 `~/kun/minicomm`。上卡前必查空闲 GPU，避免误撞他人任务。
 

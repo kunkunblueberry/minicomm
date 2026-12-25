@@ -1,0 +1,1 @@
+#error "FORBIDDEN: #include <shared_mutex> is banned in minicomm."
