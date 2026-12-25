@@ -1,0 +1,14 @@
+build/
+build-*/
+.deps/
+*.tar
+*.tar.gz
+*.o
+*.a
+*.so
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.nsys-rep
+*.sqlite
