@@ -1,0 +1,1 @@
+#error "FORBIDDEN: #include <condition_variable> is banned in minicomm."
