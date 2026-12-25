@@ -222,6 +222,9 @@ CommResources::~CommResources() noexcept { destroy(); }
 
 void CommResources::barrier() {
   if (!initialized_) fail_loud("barrier", "CommResources is not initialized");
+  if (is_runtime_frozen()) {
+    fail_loud("barrier", "CommResources::barrier() called after freeze_runtime()");
+  }
   bootstrap_.barrier();
 }
 

@@ -309,6 +309,13 @@ void Bootstrap::init(int rank, int world_size, const std::string& uds_path, int 
       if (rem <= 0) fail_loud("init", "connect() timed out waiting for rank 0", err);
       ::poll(nullptr, 0, std::min(rem, 5));
     }
+    ucred cred{};
+    socklen_t cred_len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred.uid != ::geteuid()) {
+      ::close(fd);
+      fail_loud("init", "SO_PEERCRED uid mismatch on connected UDS server");
+    }
     peer_fds_[0] = fd;
     const std::int32_t my_rank = rank;
     send_exact(fd, &my_rank, sizeof(my_rank), deadline, "handshake_rank");

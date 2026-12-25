@@ -416,9 +416,22 @@ void trigger_wrap_cuda_stream_sync() {
   (void)cudaStreamSynchronize(nullptr);
 }
 
+void trigger_wrap_cuda_event_sync() {
+  minicomm::freeze_runtime();
+  (void)cudaEventSynchronize(nullptr);
+}
+
 void trigger_wrap_socket() {
   minicomm::freeze_runtime();
   (void)::socket(AF_UNIX, SOCK_STREAM, 0);
+}
+
+void trigger_frozen_barrier() {
+  minicomm::ResourceConfig cfg{0, 1, 0, 4096, 4096, "", 1500};
+  minicomm::CommResources res;
+  res.init(cfg);
+  minicomm::freeze_runtime();
+  res.barrier();
 }
 
 int test_wrap_death_suite() {
@@ -433,17 +446,25 @@ int test_wrap_death_suite() {
   fails += expect_sigabrt("wrap_cudaMemset", trigger_wrap_cuda_memset, "cudaMemset");
   fails += expect_sigabrt("wrap_cudaStreamSynchronize", trigger_wrap_cuda_stream_sync,
                           "cudaStreamSynchronize");
+  fails += expect_sigabrt("wrap_cudaEventSynchronize", trigger_wrap_cuda_event_sync,
+                          "cudaEventSynchronize");
   fails += expect_sigabrt("wrap_socket", trigger_wrap_socket, "socket");
+  fails += expect_sigabrt("frozen_barrier", trigger_frozen_barrier,
+                          "CommResources::barrier() called after freeze_runtime()");
   return fails;
 }
 
 int test_fault_existing_file_preserved() {
-  const std::string path =
-      "/tmp/minicomm_adv_existing_" + std::to_string(static_cast<long>(::getpid())) + ".dat";
-  FILE* f = std::fopen(path.c_str(), "wb");
-  if (!f) return 1;
-  std::fwrite("KEEP", 1, 4, f);
-  std::fclose(f);
+  char tmpl[] = "/tmp/minicomm_adv_existing_XXXXXX";
+  const int tmp_fd = ::mkstemp(tmpl);
+  if (tmp_fd < 0) return 1;
+  const ssize_t wr = ::write(tmp_fd, "KEEP", 4);
+  ::close(tmp_fd);
+  if (wr != 4) {
+    ::unlink(tmpl);
+    return 1;
+  }
+  const std::string path(tmpl);
 
   int err_pipe[2]{-1, -1};
   if (::pipe(err_pipe) != 0) {
