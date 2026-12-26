@@ -312,5 +312,6 @@ int main(int argc, char** argv) {
   fails += run_world(1, false);
   if (max_w >= 2) fails += run_world(2, run_bench);
   if (max_w >= 4) fails += run_world(4, run_bench);
+  if (max_w >= 8) fails += run_world(8, false);
   return fails == 0 ? 0 : 1;
 }
