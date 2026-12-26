@@ -147,6 +147,82 @@ __global__ inline void channel_advance_seq_kernel(ChannelView ch) {
   local->gpu_seq.value = local->gpu_seq.value + 1ULL;
 }
 
+// Multi-CTA Push for all peers (including local self-copy to `local_dst + me * peer_bytes`).
+// Grid is partitioned into `world_size` groups of `ctas_per_peer` CTAs so each peer gets an
+// independent `[0, ctas_per_peer * blockDim.x)` thread index range.
+__global__ inline void channel_push_all_kernel(ChannelView ch, const void* local_src,
+                                               void* local_dst, std::size_t peer_bytes,
+                                               int ctas_per_peer) {
+  if (peer_bytes > ch.slot_peer_stride || ctas_per_peer <= 0) __trap();
+  const int dst = static_cast<int>(blockIdx.x) / ctas_per_peer;
+  if (dst >= ch.data.world_size) return;
+  const int local_cta = static_cast<int>(blockIdx.x) % ctas_per_peer;
+  const std::uint32_t tid = static_cast<std::uint32_t>(local_cta) * blockDim.x + threadIdx.x;
+  const std::uint32_t nthreads = static_cast<std::uint32_t>(ctas_per_peer) * blockDim.x;
+
+  const int me = ch.data.rank;
+  const auto* src_slice =
+      static_cast<const std::uint8_t*>(local_src) + static_cast<std::size_t>(dst) * peer_bytes;
+  if (dst == me) {
+    auto* dst_slice =
+        static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(me) * peer_bytes;
+    put_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
+    return;
+  }
+  const std::uint64_t e = channel_current_epoch(ch);
+  const int s = channel_slot_index(e, ch.depth);
+  put_bytes(channel_slot_ptr(ch, dst, s, me), src_slice, peer_bytes, tid, nthreads);
+}
+
+// Multi-CTA local consume from remote peers' incoming slots into `local_dst + src * peer_bytes`.
+__global__ inline void channel_consume_all_kernel(ChannelView ch, void* local_dst,
+                                                  std::size_t peer_bytes, int ctas_per_peer) {
+  if (peer_bytes > ch.slot_peer_stride || ctas_per_peer <= 0) __trap();
+  const int src = static_cast<int>(blockIdx.x) / ctas_per_peer;
+  if (src >= ch.data.world_size || src == ch.data.rank) return;
+  const int local_cta = static_cast<int>(blockIdx.x) % ctas_per_peer;
+  const std::uint32_t tid = static_cast<std::uint32_t>(local_cta) * blockDim.x + threadIdx.x;
+  const std::uint32_t nthreads = static_cast<std::uint32_t>(ctas_per_peer) * blockDim.x;
+
+  const int me = ch.data.rank;
+  const std::uint64_t e = channel_current_epoch(ch);
+  const int s = channel_slot_index(e, ch.depth);
+  auto* dst_slice =
+      static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
+  put_bytes(dst_slice, channel_slot_ptr(ch, me, s, src), peer_bytes, tid, nthreads);
+}
+
+// Stream-ordered, CUDA Graph-capturable Simple all-to-all exchange using GPU-resident `gpu_seq`.
+// Supports `peer_bytes == 0` (still performs full cross-rank synchronization) and `world_size == 1`.
+inline void launch_simple_exchange(const ChannelView& ch, const void* local_src, void* local_dst,
+                                   std::size_t peer_bytes, cudaStream_t stream,
+                                   std::uint64_t timeout_ns = 5000000000ULL,
+                                   int ctas_per_peer = 8) {
+  if (peer_bytes > ch.slot_peer_stride || ctas_per_peer <= 0) {
+    std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: invalid args\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  const int ws = ch.data.world_size;
+  if (ws > 1) {
+    channel_wait_ack_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
+  }
+  if (peer_bytes > 0) {
+    channel_push_all_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(ch, local_src, local_dst,
+                                                                    peer_bytes, ctas_per_peer);
+  }
+  if (ws > 1) {
+    channel_publish_ready_kernel<<<1, 32, 0, stream>>>(ch);
+    channel_wait_ready_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
+    if (peer_bytes > 0) {
+      channel_consume_all_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(ch, local_dst, peer_bytes,
+                                                                         ctas_per_peer);
+    }
+    channel_send_ack_kernel<<<1, 32, 0, stream>>>(ch);
+  }
+  channel_advance_seq_kernel<<<1, 1, 0, stream>>>(ch);
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace minicomm
