@@ -41,6 +41,12 @@ __global__ void fill_src_kernel(std::uint8_t* src, int me, int ws, std::size_t p
   }
 }
 
+__global__ void fill_canary_kernel(std::uint8_t* dst, std::size_t bytes) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < bytes; i += stride) dst[i] = kCanary;
+}
+
 __global__ void verify_dst_kernel(const std::uint8_t* buf, std::size_t total_window,
                                   std::size_t base_off, int me, int ws, std::size_t peer_bytes,
                                   std::uint32_t salt, int* out_errors) {
@@ -132,6 +138,8 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
   verify_dst_kernel<<<16, 256, 0, stream>>>(d_dst + kGuard,
                                             static_cast<std::size_t>(world_size) * 4096, 0, rank,
                                             world_size, 4096, 50u, d_errors);
+  fill_canary_kernel<<<32, 256, 0, stream>>>(d_dst + kGuard,
+                                             static_cast<std::size_t>(world_size) * 262144);
   fill_src_kernel<<<32, 256, 0, stream>>>(d_src, rank, world_size, 262144, 51u);
   minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, 262144, stream, kTimeoutNs);
   verify_dst_kernel<<<32, 256, 0, stream>>>(d_dst + kGuard,
@@ -196,27 +204,31 @@ int run_world(int world_size) {
   return fails;
 }
 
-// Death test: forbid in-place / partial overlap between `ch.src.ptrs[me]` and `local_dst`.
-int run_overlap_death_test() {
+// Death test: forbid dst overlap with either `ch.src.ptrs[me]` or `ch.ctrl.ptrs[me]`.
+int run_overlap_death_test(bool overlap_ctrl) {
   const pid_t pid = ::fork();
   if (pid < 0) return 1;
   if (pid == 0) {
     const std::string uds = "/tmp/minicomm_direct_ovl_" +
-                            std::to_string(static_cast<long>(::getpid())) + ".sock";
+                            std::to_string(static_cast<long>(::getpid())) +
+                            (overlap_ctrl ? "_ctrl.sock" : "_src.sock");
     minicomm::CommResources res;
     res.init(minicomm::ResourceConfig{0, 1, 0, uds, 5000});
     const int sid = res.alloc_buffer(4096);
     const int cid = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
     const auto ch = minicomm::make_direct_all_to_all(res.buffer_view(sid), res.buffer_view(cid));
-    minicomm::launch_all_to_all_direct(ch, ch.src.ptrs[0], 4096, nullptr, kTimeoutNs);
+    void* bad_dst = overlap_ctrl ? ch.ctrl.ptrs[0] : ch.src.ptrs[0];
+    minicomm::launch_all_to_all_direct(ch, bad_dst, 8, nullptr, kTimeoutNs);
     std::exit(0);
   }
   int st = 0;
   if (::waitpid(pid, &st, 0) < 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {
-    std::fprintf(stderr, "[direct_a2a] overlap death test failed (status=0x%x)\n", st);
+    std::fprintf(stderr, "[direct_a2a] overlap(%s) death test failed (status=0x%x)\n",
+                 overlap_ctrl ? "ctrl" : "src", st);
     return 1;
   }
-  std::printf("[direct_a2a] PASS (in-place overlap death test SIGABRT)\n");
+  std::printf("[direct_a2a] PASS (%s overlap death test SIGABRT)\n",
+              overlap_ctrl ? "ctrl" : "src");
   std::fflush(stdout);
   return 0;
 }
@@ -234,7 +246,10 @@ int main(int argc, char** argv) {
     }
   }
   int fails = 0;
-  if (run_abort_tests) fails += run_overlap_death_test();
+  if (run_abort_tests) {
+    fails += run_overlap_death_test(false);
+    fails += run_overlap_death_test(true);
+  }
   fails += run_world(1);
   if (max_w >= 2) fails += run_world(2);
   if (max_w >= 4) fails += run_world(4);

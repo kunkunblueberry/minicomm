@@ -366,9 +366,13 @@ inline void launch_all_to_all_direct(const DirectAllToAllChannel& ch, void* loca
     }
     const std::size_t total_io = static_cast<std::size_t>(ws) * peer_bytes;
     const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(ch.src.ptrs[me]);
+    const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]);
     const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(local_dst);
-    if (s_lo < d_lo + total_io && d_lo < s_lo + total_io) {
-      std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: src/dst overlap\n");
+    const bool ovl_src = (s_lo < d_lo + total_io && d_lo < s_lo + total_io);
+    const bool ovl_ctrl = (c_lo < d_lo + total_io && d_lo < c_lo + ch.ctrl.bytes);
+    if (ovl_src || ovl_ctrl) {
+      std::fprintf(stderr,
+                   "[minicomm][collective] FATAL launch_all_to_all_direct: dst overlaps src/ctrl\n");
       std::fflush(stderr);
       std::abort();
     }
