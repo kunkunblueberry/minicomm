@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "minicomm/channel.cuh"
 #include "minicomm/resources.hpp"
 
 namespace minicomm {
@@ -159,6 +160,264 @@ inline void launch_moe_route_plan(const MoEConfig& cfg, const int* topk_idx,
     std::abort();
   }
   moe_build_route_plan_kernel<<<1, 256, 0, stream>>>(cfg, topk_idx, d_num_tokens, plan);
+}
+
+// --- PR #17: Zero-Copy Direct Pull MoE Dispatch (fixed-slot, dedup per dst rank) ---
+
+// Sender-side IPC metadata layout inside `meta.ptrs[r]`:
+//   [0, W):                     send_counts[W]       (int32)
+//   [W, W + W*M):               send_token_idx[W*M]  (int32)
+//   [W + W*M, +M*K):            topk_idx[M*K]        (int32)
+//   [W + W*M + M*K, +M*K):      topk_weights[M*K]    (float, 4B)
+inline std::size_t moe_dispatch_meta_bytes(const MoEConfig& cfg) noexcept {
+  validate_moe_config(cfg);
+  const std::size_t w = static_cast<std::size_t>(cfg.world_size);
+  const std::size_t m = static_cast<std::size_t>(cfg.max_tokens_per_rank);
+  const std::size_t k = static_cast<std::size_t>(cfg.top_k);
+  return (w + w * m + 2u * m * k) * sizeof(int);
+}
+
+inline std::size_t moe_token_row_bytes(const MoEConfig& cfg) noexcept {
+  validate_moe_config(cfg);
+  return static_cast<std::size_t>(cfg.hidden_dim) * 2u;  // BF16 = 2B/elem, H % 8 == 0 -> 16B aligned
+}
+
+inline std::size_t moe_src_tokens_bytes(const MoEConfig& cfg) noexcept {
+  return static_cast<std::size_t>(cfg.max_tokens_per_rank) * moe_token_row_bytes(cfg);
+}
+
+inline std::size_t moe_recv_tokens_bytes(const MoEConfig& cfg) noexcept {
+  return static_cast<std::size_t>(cfg.world_size) * moe_src_tokens_bytes(cfg);
+}
+
+// Non-owning POD channel binding IPC views owned by CommResources.
+struct MoEDispatchChannel {
+  MoEConfig cfg;
+  PeerBufferView ctrl;
+  PeerBufferView src_tokens;
+  PeerBufferView meta;
+};
+
+static_assert(std::is_trivially_copyable_v<MoEDispatchChannel>,
+              "MoEDispatchChannel must be trivially copyable POD");
+
+// Non-owning POD view over caller-owned local Dispatch receive buffers.
+struct MoEDispatchRecv {
+  int* recv_counts;         // [W]
+  void* recv_tokens;        // [W * M * H] BF16 (16B aligned)
+  int* recv_topk_idx;       // [W * M * K]
+  float* recv_topk_weights; // [W * M * K]
+};
+
+static_assert(std::is_trivially_copyable_v<MoEDispatchRecv>,
+              "MoEDispatchRecv must be trivially copyable POD");
+
+inline MoEDispatchChannel make_moe_dispatch_channel(const MoEConfig& cfg,
+                                                    const PeerBufferView& ctrl_v,
+                                                    const PeerBufferView& src_tokens_v,
+                                                    const PeerBufferView& meta_v) noexcept {
+  validate_moe_config(cfg);
+  const std::size_t need_src = moe_src_tokens_bytes(cfg);
+  const std::size_t need_meta = moe_dispatch_meta_bytes(cfg);
+  bool ok = (ctrl_v.world_size == cfg.world_size && ctrl_v.rank == cfg.rank &&
+             src_tokens_v.world_size == cfg.world_size && src_tokens_v.rank == cfg.rank &&
+             meta_v.world_size == cfg.world_size && meta_v.rank == cfg.rank &&
+             ctrl_v.bytes >= sizeof(ChannelCtrl) && src_tokens_v.bytes >= need_src &&
+             meta_v.bytes >= need_meta);
+  for (int r = 0; ok && r < cfg.world_size; ++r) {
+    if (ctrl_v.ptrs[r] == nullptr || src_tokens_v.ptrs[r] == nullptr ||
+        meta_v.ptrs[r] == nullptr ||
+        (reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[r]) & (alignof(ChannelCtrl) - 1)) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(src_tokens_v.ptrs[r]) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(meta_v.ptrs[r]) & 3u) != 0u) {
+      ok = false;
+      break;
+    }
+    const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[r]);
+    const std::uintptr_t c_hi = c_lo + ctrl_v.bytes;
+    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(src_tokens_v.ptrs[r]);
+    const std::uintptr_t s_hi = s_lo + src_tokens_v.bytes;
+    const std::uintptr_t m_lo = reinterpret_cast<std::uintptr_t>(meta_v.ptrs[r]);
+    const std::uintptr_t m_hi = m_lo + meta_v.bytes;
+    if ((c_lo < s_hi && s_lo < c_hi) || (c_lo < m_hi && m_lo < c_hi) ||
+        (s_lo < m_hi && m_lo < s_hi)) {
+      ok = false;
+      break;
+    }
+  }
+  if (!ok) {
+    std::fprintf(stderr, "[minicomm][moe] FATAL make_moe_dispatch_channel: invalid views\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  return MoEDispatchChannel{cfg, ctrl_v, src_tokens_v, meta_v};
+}
+
+__global__ inline void moe_dispatch_ready_kernel(MoEDispatchChannel ch, MoERoutePlan plan,
+                                                 const int* __restrict__ topk_idx,
+                                                 const float* __restrict__ topk_weights,
+                                                 const int* __restrict__ d_num_tokens,
+                                                 std::uint64_t timeout_ns) {
+  if (gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1 || blockDim.y != 1 || blockDim.z != 1 ||
+      static_cast<int>(blockDim.x) < ch.cfg.world_size) {
+    __trap();
+  }
+  const int me = ch.cfg.rank;
+  const int ws = ch.cfg.world_size;
+  const int max_m = ch.cfg.max_tokens_per_rank;
+  const int k_top = ch.cfg.top_k;
+
+  __shared__ int s_num_tokens;
+  if (threadIdx.x == 0) {
+    const int t = *d_num_tokens;
+    if (t < 0 || t > max_m) __trap();
+    s_num_tokens = t;
+  }
+  __syncthreads();
+  const int num_tokens = s_num_tokens;
+
+  // Stage compact routing metadata into local IPC `meta.ptrs[me]` before publishing ready.
+  auto* m_counts = static_cast<int*>(ch.meta.ptrs[me]);
+  int* m_idx = m_counts + ws;
+  int* m_topk = m_idx + static_cast<std::size_t>(ws) * static_cast<std::size_t>(max_m);
+  auto* m_weights = reinterpret_cast<float*>(
+      m_topk + static_cast<std::size_t>(max_m) * static_cast<std::size_t>(k_top));
+
+  if (static_cast<int>(threadIdx.x) < ws) {
+    const int c = plan.send_counts[threadIdx.x];
+    if (c < 0 || c > num_tokens) __trap();
+    m_counts[threadIdx.x] = c;
+  }
+  __syncthreads();
+
+  for (int dst = 0; dst < ws; ++dst) {
+    const int cnt = m_counts[dst];
+    const std::size_t base = static_cast<std::size_t>(dst) * static_cast<std::size_t>(max_m);
+    for (int i = static_cast<int>(threadIdx.x); i < cnt; i += static_cast<int>(blockDim.x)) {
+      m_idx[base + static_cast<std::size_t>(i)] = plan.send_token_idx[base + static_cast<std::size_t>(i)];
+    }
+  }
+  const std::size_t tk_total = static_cast<std::size_t>(num_tokens) * static_cast<std::size_t>(k_top);
+  for (std::size_t i = threadIdx.x; i < tk_total; i += blockDim.x) {
+    m_topk[i] = topk_idx[i];
+    m_weights[i] = topk_weights[i];
+  }
+  __syncthreads();
+
+  if (ws > 1 && static_cast<int>(threadIdx.x) < ws && static_cast<int>(threadIdx.x) != me) {
+    const int r = static_cast<int>(threadIdx.x);
+    auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+    const int s = static_cast<int>((e - 1ULL) & 1ULL);
+    signal_sys(&peer_ctrl->ready[s][me].value, e);
+    wait_sys(&local_ctrl->ready[s][r].value, e, timeout_ns);
+  }
+}
+
+__global__ inline void moe_dispatch_pull_kernel(MoEDispatchChannel ch, MoEDispatchRecv recv,
+                                                int ctas_per_peer) {
+  if (ctas_per_peer <= 0) __trap();
+  const int me = ch.cfg.rank;
+  const int ws = ch.cfg.world_size;
+  const int step = static_cast<int>(blockIdx.x) / ctas_per_peer;
+  if (step >= ws) return;
+  const int src = (me + step) % ws;
+  const int local_cta = static_cast<int>(blockIdx.x) % ctas_per_peer;
+
+  const int max_m = ch.cfg.max_tokens_per_rank;
+  const int k_top = ch.cfg.top_k;
+  const std::size_t row_bytes = static_cast<std::size_t>(ch.cfg.hidden_dim) * 2u;
+
+  const auto* r_counts = static_cast<const int*>(ch.meta.ptrs[src]);
+  const int* r_idx = r_counts + ws;
+  const int* r_topk = r_idx + static_cast<std::size_t>(ws) * static_cast<std::size_t>(max_m);
+  const auto* r_weights = reinterpret_cast<const float*>(
+      r_topk + static_cast<std::size_t>(max_m) * static_cast<std::size_t>(k_top));
+
+  const int cnt = r_counts[me];
+  if (cnt < 0 || cnt > max_m) __trap();
+  if (local_cta == 0 && threadIdx.x == 0) {
+    recv.recv_counts[src] = cnt;
+  }
+
+  const auto* src_base = static_cast<const std::uint8_t*>(ch.src_tokens.ptrs[src]);
+  auto* dst_base = static_cast<std::uint8_t*>(recv.recv_tokens);
+  const std::size_t src_slot_base = static_cast<std::size_t>(src) * static_cast<std::size_t>(max_m);
+  const std::size_t me_idx_base = static_cast<std::size_t>(me) * static_cast<std::size_t>(max_m);
+
+  // Each CTA pulls 1 unique token row at a time with full 256-thread 16B coalescing,
+  // and copies its topk_idx + topk_weights before ack.
+  for (int i = local_cta; i < cnt; i += ctas_per_peer) {
+    const int src_tok = r_idx[me_idx_base + static_cast<std::size_t>(i)];
+    if (src_tok < 0 || src_tok >= max_m) __trap();
+    const std::size_t dst_slot = src_slot_base + static_cast<std::size_t>(i);
+    get_bytes(dst_base + dst_slot * row_bytes,
+              src_base + static_cast<std::size_t>(src_tok) * row_bytes, row_bytes, threadIdx.x,
+              blockDim.x);
+    if (static_cast<int>(threadIdx.x) < k_top) {
+      const std::size_t k = threadIdx.x;
+      recv.recv_topk_idx[dst_slot * static_cast<std::size_t>(k_top) + k] =
+          r_topk[static_cast<std::size_t>(src_tok) * static_cast<std::size_t>(k_top) + k];
+      recv.recv_topk_weights[dst_slot * static_cast<std::size_t>(k_top) + k] =
+          r_weights[static_cast<std::size_t>(src_tok) * static_cast<std::size_t>(k_top) + k];
+    }
+  }
+}
+
+__global__ inline void moe_dispatch_ack_kernel(MoEDispatchChannel ch, std::uint64_t timeout_ns) {
+  if (blockIdx.x != 0) return;
+  const int me = ch.cfg.rank;
+  const int ws = ch.cfg.world_size;
+  auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+  const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int r = static_cast<int>(threadIdx.x);
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ack[s][me].value, e);
+    wait_sys(&local_ctrl->ack[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    local_ctrl->gpu_seq.value = e;
+  }
+}
+
+inline void launch_moe_dispatch(const MoEDispatchChannel& ch, const MoERoutePlan& plan,
+                                const int* topk_idx, const float* topk_weights,
+                                const int* d_num_tokens, const MoEDispatchRecv& recv,
+                                cudaStream_t stream,
+                                std::uint64_t timeout_ns = 5000000000ULL) {
+  if (topk_idx == nullptr || topk_weights == nullptr || d_num_tokens == nullptr ||
+      recv.recv_counts == nullptr || recv.recv_tokens == nullptr ||
+      recv.recv_topk_idx == nullptr || recv.recv_topk_weights == nullptr ||
+      (reinterpret_cast<std::uintptr_t>(recv.recv_tokens) & 15u) != 0u) {
+    std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: invalid args\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  const int me = ch.cfg.rank;
+  const int ws = ch.cfg.world_size;
+  const std::size_t recv_bytes = moe_recv_tokens_bytes(ch.cfg);
+  const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(recv.recv_tokens);
+  const std::uintptr_t d_hi = d_lo + recv_bytes;
+  const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(ch.src_tokens.ptrs[me]);
+  const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]);
+  const std::uintptr_t m_lo = reinterpret_cast<std::uintptr_t>(ch.meta.ptrs[me]);
+  if ((d_lo < s_lo + ch.src_tokens.bytes && s_lo < d_hi) ||
+      (d_lo < c_lo + ch.ctrl.bytes && c_lo < d_hi) ||
+      (d_lo < m_lo + ch.meta.bytes && m_lo < d_hi)) {
+    std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv_tokens overlap\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+
+  const int ctas_per_peer = (96 / ws > 0) ? (96 / ws) : 1;
+  moe_dispatch_ready_kernel<<<1, 256, 0, stream>>>(ch, plan, topk_idx, topk_weights, d_num_tokens,
+                                                   timeout_ns);
+  moe_dispatch_pull_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(ch, recv, ctas_per_peer);
+  moe_dispatch_ack_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
 }
 
 #endif  // defined(__CUDACC__)
