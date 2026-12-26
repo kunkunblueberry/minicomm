@@ -199,6 +199,200 @@ inline void launch_all_to_all(const CollectiveChannel& cc, const void* local_src
                          ctas_per_peer);
 }
 
+// --- Zero-Copy Direct Pull All-to-All (no staging buffer, 1-kernel <=8KiB / 3-kernel >8KiB) ---
+
+inline constexpr std::size_t kDirectPullFusedMaxBytes = 8192;  // 8 KiB/peer (1 CTA); >8 KiB uses multi-CTA 3-kernel
+
+// Non-owning POD handle binding a registered source PeerBufferView and an independent 4224B
+// ChannelCtrl PeerBufferView for zero-copy direct NVLink Pull AllToAll.
+struct DirectAllToAllChannel {
+  PeerBufferView src;
+  PeerBufferView ctrl;
+};
+
+static_assert(std::is_trivially_copyable_v<DirectAllToAllChannel>,
+              "DirectAllToAllChannel must be trivially copyable POD");
+
+inline DirectAllToAllChannel make_direct_all_to_all(const PeerBufferView& src_v,
+                                                    const PeerBufferView& ctrl_v) noexcept {
+  const bool valid_ranks = (src_v.world_size >= 1 && src_v.world_size <= kMaxRanks &&
+                            ctrl_v.world_size == src_v.world_size && ctrl_v.rank == src_v.rank &&
+                            src_v.rank >= 0 && src_v.rank < src_v.world_size);
+  bool ok = valid_ranks && ctrl_v.bytes >= sizeof(ChannelCtrl);
+  for (int r = 0; ok && r < src_v.world_size; ++r) {
+    if (src_v.ptrs[r] == nullptr || ctrl_v.ptrs[r] == nullptr ||
+        (reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[r]) & (alignof(ChannelCtrl) - 1)) != 0) {
+      ok = false;
+      break;
+    }
+    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(src_v.ptrs[r]);
+    const std::uintptr_t s_hi = s_lo + src_v.bytes;
+    const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[r]);
+    const std::uintptr_t c_hi = c_lo + ctrl_v.bytes;
+    if (s_lo < c_hi && c_lo < s_hi) {
+      ok = false;
+      break;
+    }
+  }
+  if (!ok) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL make_direct_all_to_all: invalid views\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  return DirectAllToAllChannel{src_v, ctrl_v};
+}
+
+__global__ inline void direct_pull_fused_kernel(DirectAllToAllChannel ch, void* __restrict__ local_dst,
+                                                std::size_t peer_bytes, std::uint64_t timeout_ns) {
+  if (gridDim.x != 1 || blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1) __trap();
+  const int me = ch.src.rank;
+  const int ws = ch.src.world_size;
+  if (peer_bytes > ch.src.bytes / static_cast<std::size_t>(ws)) __trap();
+
+  auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+  const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int r = static_cast<int>(threadIdx.x);
+
+  // 1. Publish ready = e (my src_v is filled) and wait for all peers' ready >= e.
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ready[s][me].value, e);
+    wait_sys(&local_ctrl->ready[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+
+  // 2. Warp-partitioned zero-copy Pull with peer rotation (8 warps across `ws` peers).
+  if (peer_bytes > 0) {
+    const int warps_per_peer = 8 / ws;
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int step = warp_id / warps_per_peer;
+    if (step < ws) {
+      const int src = (me + step) % ws;
+      const std::uint32_t tid =
+          static_cast<std::uint32_t>(warp_id % warps_per_peer) * 32u + (threadIdx.x & 31u);
+      const std::uint32_t nthreads = static_cast<std::uint32_t>(warps_per_peer) * 32u;
+      auto* dst_slice =
+          static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
+      const auto* src_slice = static_cast<const std::uint8_t*>(ch.src.ptrs[src]) +
+                              static_cast<std::size_t>(me) * peer_bytes;
+      get_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
+    }
+  }
+  __syncthreads();
+
+  // 3. Publish ack = e (done reading peers' src_v), wait all acks, then advance gpu_seq.
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ack[s][me].value, e);
+    wait_sys(&local_ctrl->ack[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    local_ctrl->gpu_seq.value = e;
+  }
+}
+
+__global__ inline void direct_pull_ready_kernel(DirectAllToAllChannel ch,
+                                                std::uint64_t timeout_ns) {
+  if (blockIdx.x != 0) return;
+  const int me = ch.src.rank;
+  const int ws = ch.src.world_size;
+  const int r = static_cast<int>(threadIdx.x);
+  if (r >= ws || r == me) return;
+  auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+  auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+  const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  signal_sys(&peer_ctrl->ready[s][me].value, e);
+  wait_sys(&local_ctrl->ready[s][r].value, e, timeout_ns);
+}
+
+__global__ inline void direct_pull_copy_kernel(DirectAllToAllChannel ch, void* __restrict__ local_dst,
+                                               std::size_t peer_bytes, int ctas_per_peer) {
+  const int me = ch.src.rank;
+  const int ws = ch.src.world_size;
+  if (ctas_per_peer <= 0 || peer_bytes > ch.src.bytes / static_cast<std::size_t>(ws)) __trap();
+  const int step = static_cast<int>(blockIdx.x) / ctas_per_peer;
+  if (step >= ws) return;
+  const int src = (me + step) % ws;
+  const int local_cta = static_cast<int>(blockIdx.x) % ctas_per_peer;
+  const std::uint32_t tid = static_cast<std::uint32_t>(local_cta) * blockDim.x + threadIdx.x;
+  const std::uint32_t nthreads = static_cast<std::uint32_t>(ctas_per_peer) * blockDim.x;
+  auto* dst_slice =
+      static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
+  const auto* src_slice = static_cast<const std::uint8_t*>(ch.src.ptrs[src]) +
+                          static_cast<std::size_t>(me) * peer_bytes;
+  get_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
+}
+
+__global__ inline void direct_pull_ack_kernel(DirectAllToAllChannel ch, std::uint64_t timeout_ns) {
+  if (blockIdx.x != 0) return;
+  const int me = ch.src.rank;
+  const int ws = ch.src.world_size;
+  auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+  const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int r = static_cast<int>(threadIdx.x);
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ack[s][me].value, e);
+    wait_sys(&local_ctrl->ack[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    local_ctrl->gpu_seq.value = e;
+  }
+}
+
+// Stream-ordered, CUDA Graph-capturable zero-copy Direct Pull AllToAll.
+// Requires `local_dst` disjoint from `ch.src.ptrs[me]` (forbids in-place/partial overlap because
+// remote peers concurrently read `ch.src.ptrs[me]`). Supports `peer_bytes == 0` and `W == 1`.
+inline void launch_all_to_all_direct(const DirectAllToAllChannel& ch, void* local_dst,
+                                     std::size_t peer_bytes, cudaStream_t stream,
+                                     std::uint64_t timeout_ns = 5000000000ULL) {
+  const int ws = ch.src.world_size;
+  const int me = ch.src.rank;
+  if (peer_bytes > ch.src.bytes / static_cast<std::size_t>(ws)) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: peer_bytes OOB\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  if (peer_bytes > 0) {
+    if (local_dst == nullptr) {
+      std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: null dst\n");
+      std::fflush(stderr);
+      std::abort();
+    }
+    const std::size_t total_io = static_cast<std::size_t>(ws) * peer_bytes;
+    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(ch.src.ptrs[me]);
+    const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]);
+    const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(local_dst);
+    const bool ovl_src = (s_lo < d_lo + total_io && d_lo < s_lo + total_io);
+    const bool ovl_ctrl = (c_lo < d_lo + total_io && d_lo < c_lo + ch.ctrl.bytes);
+    if (ovl_src || ovl_ctrl) {
+      std::fprintf(stderr,
+                   "[minicomm][collective] FATAL launch_all_to_all_direct: dst overlaps src/ctrl\n");
+      std::fflush(stderr);
+      std::abort();
+    }
+  }
+
+  if (peer_bytes <= kDirectPullFusedMaxBytes) {
+    direct_pull_fused_kernel<<<1, 256, 0, stream>>>(ch, local_dst, peer_bytes, timeout_ns);
+    return;
+  }
+
+  const int ctas_per_peer =
+      (peer_bytes >= (1u << 20)) ? ((96 / ws > 0) ? (96 / ws) : 1) : ((32 / ws > 0) ? (32 / ws) : 1);
+  if (ws > 1) {
+    direct_pull_ready_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
+  }
+  direct_pull_copy_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(ch, local_dst, peer_bytes,
+                                                                  ctas_per_peer);
+  direct_pull_ack_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace minicomm
