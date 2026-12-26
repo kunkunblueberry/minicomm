@@ -117,9 +117,23 @@ __device__ __forceinline__ void copy_bytes_coop(void* __restrict__ dst_ptr,
     }
     const std::size_t rem = bytes - head;
     const std::size_t vecs = rem >> 4;
-    auto* d4 = reinterpret_cast<uint4*>(dst + head);
-    const auto* s4 = reinterpret_cast<const uint4*>(src + head);
-    for (std::size_t i = tid; i < vecs; i += nthreads) {
+    auto* __restrict__ d4 = reinterpret_cast<uint4*>(dst + head);
+    const auto* __restrict__ s4 = reinterpret_cast<const uint4*>(src + head);
+    const std::size_t step = static_cast<std::size_t>(nthreads);
+    const std::size_t step4 = step * 4u;
+    const std::size_t vecs_unroll = (vecs >= step * 3u) ? (vecs - step * 3u) : 0u;
+    std::size_t i = tid;
+    for (; i < vecs_unroll; i += step4) {
+      const uint4 v0 = s4[i];
+      const uint4 v1 = s4[i + step];
+      const uint4 v2 = s4[i + step * 2u];
+      const uint4 v3 = s4[i + step * 3u];
+      d4[i] = v0;
+      d4[i + step] = v1;
+      d4[i + step * 2u] = v2;
+      d4[i + step * 3u] = v3;
+    }
+    for (; i < vecs; i += step) {
       d4[i] = s4[i];
     }
     const std::size_t tail_off = head + (vecs << 4);
