@@ -1,0 +1,347 @@
+#include "minicomm/bootstrap.hpp"
+#include "minicomm/collective.cuh"
+#include "minicomm/resources.hpp"
+
+#include <cuda_runtime.h>
+#include <nccl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace {
+
+constexpr std::uint64_t kTimeoutNs = 5000000000ULL;
+constexpr std::size_t kMaxP2pBytes = 64u << 20;   // 64 MiB
+constexpr std::size_t kMaxA2aPeerBytes = 16u << 20;  // 16 MiB/peer (128 MiB/rank @ W=8)
+
+#define CUDA_CHECK(expr)                                                               \
+  do {                                                                                 \
+    cudaError_t _e = (expr);                                                           \
+    if (_e != cudaSuccess) {                                                           \
+      std::fprintf(stderr, "[bench] CUDA error %d (%s) at %s:%d\n", int(_e),           \
+                   cudaGetErrorString(_e), __FILE__, __LINE__);                        \
+      std::exit(2);                                                                    \
+    }                                                                                  \
+  } while (0)
+
+#define NCCL_CHECK(expr)                                                               \
+  do {                                                                                 \
+    ncclResult_t _r = (expr);                                                          \
+    if (_r != ncclSuccess) {                                                           \
+      std::fprintf(stderr, "[bench] NCCL error %d (%s) at %s:%d\n", int(_r),           \
+                   ncclGetErrorString(_r), __FILE__, __LINE__);                        \
+      std::exit(3);                                                                    \
+    }                                                                                  \
+  } while (0)
+
+// --- P2P Kernels (2-GPU direct zero-copy put / get / LL16) ---
+__global__ void p2p_put_kernel(void* __restrict__ remote_dst, const void* __restrict__ local_src,
+                               std::size_t bytes) {
+  minicomm::put_bytes(remote_dst, local_src, bytes,
+                      blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
+}
+
+__global__ void p2p_get_kernel(void* __restrict__ local_dst, const void* __restrict__ remote_src,
+                               std::size_t bytes) {
+  minicomm::get_bytes(local_dst, remote_src, bytes,
+                      blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
+}
+
+__global__ void p2p_signal_kernel(std::uint64_t* remote_sig, std::uint64_t val) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) minicomm::signal_sys(remote_sig, val);
+}
+
+__global__ void p2p_wait_kernel(const std::uint64_t* local_sig, std::uint64_t val,
+                                std::uint64_t timeout_ns) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) minicomm::wait_sys(local_sig, val, timeout_ns);
+}
+
+__global__ void p2p_fused_put_kernel(minicomm::P2PChannel ch, std::size_t bytes,
+                                     std::uint64_t seq) {
+  minicomm::put_with_signal(ch, 0, 0, bytes, seq);
+}
+
+__global__ void p2p_ll_bidir_kernel(minicomm::LLPacket* remote_rx, minicomm::LLPacket* local_rx,
+                                    const void* local_src, void* local_dst, std::size_t bytes,
+                                    std::uint32_t flag, std::uint64_t timeout_ns) {
+  minicomm::ll_put_packets(remote_rx, local_src, bytes, flag, threadIdx.x, blockDim.x);
+  minicomm::ll_recv_packets(local_dst, local_rx, bytes, flag, threadIdx.x, blockDim.x, timeout_ns);
+}
+
+double max_rank_us(minicomm::Bootstrap& boot, double my_us) {
+  double all_us[minicomm::kMaxRanks]{};
+  boot.allgather(&my_us, all_us, sizeof(double));
+  double m = 0.0;
+  for (int r = 0; r < boot.world_size(); ++r) m = std::max(m, all_us[r]);
+  return m;
+}
+
+template <typename LaunchFn>
+double time_op_us(minicomm::Bootstrap& boot, cudaStream_t stream, int warmup, int iters,
+                  bool use_graph, LaunchFn&& launch_fn) {
+  if (!use_graph) {
+    for (int i = 0; i < warmup; ++i) launch_fn(i);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    boot.barrier();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) launch_fn(warmup + i);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto t1 = std::chrono::steady_clock::now();
+    const double my_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    return max_rank_us(boot, my_us);
+  }
+  // Graph mode: capture a single op and replay `iters` times.
+  for (int i = 0; i < warmup; ++i) launch_fn(i);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  cudaGraph_t g = nullptr;
+  cudaGraphExec_t ge = nullptr;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  launch_fn(warmup);
+  CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+  CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+  for (int i = 0; i < warmup; ++i) CUDA_CHECK(cudaGraphLaunch(ge, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  boot.barrier();
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i) CUDA_CHECK(cudaGraphLaunch(ge, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto t1 = std::chrono::steady_clock::now();
+  CUDA_CHECK(cudaGraphExecDestroy(ge));
+  CUDA_CHECK(cudaGraphDestroy(g));
+  const double my_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+  return max_rank_us(boot, my_us);
+}
+
+void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap& boot,
+                    ncclComm_t nccl_comm, cudaStream_t stream, bool use_graph) {
+  const int peer = 1 - rank;
+  const int src_id = res.alloc_buffer(kMaxP2pBytes);
+  const int dst_id = res.alloc_buffer(kMaxP2pBytes);
+  const int ctrl_id = res.alloc_buffer(8 * sizeof(minicomm::SignalSlot));
+  const std::size_t ll_cap = minicomm::ll_buffer_bytes(16384);
+  const int ll_id = res.alloc_buffer(ll_cap);
+
+  const auto src_v = res.buffer_view(src_id);
+  const auto dst_v = res.buffer_view(dst_id);
+  const auto ctrl_v = res.buffer_view(ctrl_id);
+  const auto ll_v = res.buffer_view(ll_id);
+
+  CUDA_CHECK(cudaMemsetAsync(src_v.ptrs[rank], 0x2A + rank, kMaxP2pBytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(dst_v.ptrs[rank], 0x00, kMaxP2pBytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(ctrl_v.ptrs[rank], 0x00, ctrl_v.bytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(ll_v.ptrs[rank], 0x00, ll_v.bytes, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  boot.barrier();
+
+  auto* local_slots = static_cast<minicomm::SignalSlot*>(ctrl_v.ptrs[rank]);
+  auto* remote_slots = static_cast<minicomm::SignalSlot*>(ctrl_v.ptrs[peer]);
+  std::uint64_t sig_seq = 1;
+  std::uint32_t ll_flag = 1;
+
+  const std::size_t sizes[] = {8, 64, 512, 4096, 16384, 65536, 1u << 20, 16u << 20, 64u << 20};
+  if (rank == 0) {
+    std::printf("\n=== P2P 2-GPU BIDIR (%s) ===\n", use_graph ? "CUDA Graph" : "Eager");
+    std::printf("%-10s | %9s %9s | %9s %9s | %9s %9s | %9s\n", "Bytes", "NCCL us", "NCCL GB/s",
+                "Put us", "Put GB/s", "Get us", "Get GB/s", "LL16 us");
+  }
+
+  for (std::size_t bytes : sizes) {
+    const int warmup = (bytes <= 65536) ? 20 : 5;
+    const int iters = (bytes <= 65536) ? 200 : 30;
+    const int ctas = (bytes >= (1u << 20)) ? 64 : (bytes >= 65536 ? 16 : 4);
+
+    // 1. NCCL Bidir Send+Recv
+    const double nccl_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      NCCL_CHECK(ncclGroupStart());
+      NCCL_CHECK(ncclSend(src_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
+      NCCL_CHECK(ncclRecv(dst_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
+      NCCL_CHECK(ncclGroupEnd());
+    });
+
+    // 2. minicomm Put Bidir (Push to remote dst + signal + wait)
+    const double put_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+      const std::uint64_t seq = sig_seq++;
+      if (bytes <= 4096) {
+        minicomm::P2PChannel ch{src_v.ptrs[rank], dst_v.ptrs[peer], &local_slots[0].value,
+                                &remote_slots[0].value, kMaxP2pBytes};
+        p2p_fused_put_kernel<<<1, 256, 0, stream>>>(ch, bytes, seq);
+      } else {
+        p2p_put_kernel<<<ctas, 256, 0, stream>>>(dst_v.ptrs[peer], src_v.ptrs[rank], bytes);
+        p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[0].value, seq);
+      }
+      p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[0].value, seq, kTimeoutNs);
+    });
+
+    // 3. minicomm Get Bidir (Pull from remote src + ack)
+    const double get_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+      const std::uint64_t seq = sig_seq++;
+      p2p_get_kernel<<<ctas, 256, 0, stream>>>(dst_v.ptrs[rank], src_v.ptrs[peer], bytes);
+      p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[1].value, seq);
+      p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[1].value, seq, kTimeoutNs);
+    });
+
+    // 4. minicomm LL16 Bidir (<= 16 KiB)
+    double ll_us = 0.0;
+    if (bytes <= 16384) {
+      ll_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+        const std::uint32_t f = ll_flag;
+        ll_flag = minicomm::ll_next_flag(ll_flag);
+        p2p_ll_bidir_kernel<<<1, 256, 0, stream>>>(
+            static_cast<minicomm::LLPacket*>(ll_v.ptrs[peer]),
+            static_cast<minicomm::LLPacket*>(ll_v.ptrs[rank]), src_v.ptrs[rank], dst_v.ptrs[rank],
+            bytes, f, kTimeoutNs);
+      });
+    }
+
+    // Bidir total bytes moved across link = 2 * bytes
+    const double bidir_gb = (2.0 * static_cast<double>(bytes)) / 1e9;
+    if (rank == 0) {
+      std::printf("%-10zu | %9.2f %9.1f | %9.2f %9.1f | %9.2f %9.1f | %9.2f\n", bytes, nccl_us,
+                  bidir_gb / (nccl_us * 1e-6), put_us, bidir_gb / (put_us * 1e-6), get_us,
+                  bidir_gb / (get_us * 1e-6), ll_us);
+      std::fflush(stdout);
+    }
+  }
+}
+
+void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
+                      minicomm::Bootstrap& boot, ncclComm_t nccl_comm, cudaStream_t stream,
+                      bool use_graph) {
+  const std::size_t io_bytes = static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes;
+  const std::size_t ll_stride = minicomm::ll_buffer_bytes(minicomm::kAllToAllLlMaxBytes);
+  const std::size_t ll_total = 2 * static_cast<std::size_t>(world_size) * ll_stride;
+
+  void* d_src = nullptr;
+  void* d_dst = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_src, io_bytes));
+  CUDA_CHECK(cudaMalloc(&d_dst, io_bytes));
+  CUDA_CHECK(cudaMemsetAsync(d_src, 0x11 + rank, io_bytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(d_dst, 0x00, io_bytes, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const int data_id =
+      res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes);
+  const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+  const int ll_id = res.alloc_buffer(ll_total);
+
+  const auto simple_ch = minicomm::make_channel_view(
+      res.buffer_view(data_id), res.buffer_view(ctrl_id), kMaxA2aPeerBytes, /*depth=*/2);
+  const auto ll_v = res.buffer_view(ll_id);
+  const auto cc = minicomm::make_collective_channel(res, simple_ch, &ll_v, ll_stride, stream);
+
+  const std::size_t peer_sizes[] = {4096, 65536, 1u << 20, 16u << 20};
+  if (rank == 0) {
+    std::printf("\n=== ALL-TO-ALL W=%d (%s) ===\n", world_size, use_graph ? "CUDA Graph" : "Eager");
+    std::printf("%-10s | %9s %10s | %9s %10s | %9s\n", "PeerBytes", "NCCL us", "NCCL remBW",
+                "MC us", "MC remBW", "MC/NCCL");
+  }
+
+  for (std::size_t pb : peer_sizes) {
+    const int warmup = (pb <= 65536) ? 20 : 5;
+    const int iters = (pb <= 65536) ? 200 : 30;
+
+    const double nccl_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      NCCL_CHECK(ncclGroupStart());
+      for (int p = 0; p < world_size; ++p) {
+        NCCL_CHECK(ncclSend(static_cast<const std::uint8_t*>(d_src) + p * pb, pb, ncclUint8, p,
+                            nccl_comm, stream));
+        NCCL_CHECK(ncclRecv(static_cast<std::uint8_t*>(d_dst) + p * pb, pb, ncclUint8, p,
+                            nccl_comm, stream));
+      }
+      NCCL_CHECK(ncclGroupEnd());
+    });
+
+    const double mc_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      minicomm::launch_all_to_all(cc, d_src, d_dst, pb, stream, kTimeoutNs);
+    });
+
+    const double remote_gb =
+        static_cast<double>(world_size - 1) * static_cast<double>(pb) / 1e9;
+    const double nccl_bw = remote_gb / (nccl_us * 1e-6);
+    const double mc_bw = remote_gb / (mc_us * 1e-6);
+    if (rank == 0) {
+      std::printf("%-10zu | %9.2f %8.1f GB | %9.2f %8.1f GB | %8.1f%%\n", pb, nccl_us, nccl_bw,
+                  mc_us, mc_bw, (mc_bw / nccl_bw) * 100.0);
+      std::fflush(stdout);
+    }
+  }
+
+  CUDA_CHECK(cudaFree(d_dst));
+  CUDA_CHECK(cudaFree(d_src));
+}
+
+void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
+              const std::string& uds_base) {
+  minicomm::CommResources res;
+  res.init(minicomm::ResourceConfig{rank, world_size, rank, uds_base + "_res.sock", 15000});
+
+  minicomm::Bootstrap boot;
+  boot.init(rank, world_size, uds_base + "_nccl.sock", 15000);
+
+  ncclUniqueId my_id{};
+  if (rank == 0) NCCL_CHECK(ncclGetUniqueId(&my_id));
+  ncclUniqueId all_ids[minicomm::kMaxRanks]{};
+  boot.allgather(&my_id, all_ids, sizeof(ncclUniqueId));
+
+  ncclComm_t nccl_comm = nullptr;
+  NCCL_CHECK(ncclCommInitRank(&nccl_comm, world_size, all_ids[0], rank));
+
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+
+  if ((mode == "p2p" || mode == "all") && world_size == 2) {
+    bench_p2p_2gpu(rank, res, boot, nccl_comm, stream, use_graph);
+  }
+  if (mode == "a2a" || mode == "all") {
+    bench_all_to_all(rank, world_size, res, boot, nccl_comm, stream, use_graph);
+  }
+
+  CUDA_CHECK(cudaStreamDestroy(stream));
+  NCCL_CHECK(ncclCommDestroy(nccl_comm));
+  boot.close();
+  res.destroy();
+  std::exit(0);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int world_size = 2;
+  std::string mode = "all";
+  bool use_graph = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
+      world_size = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+      mode = argv[++i];
+    } else if (std::strcmp(argv[i], "--graph") == 0 && i + 1 < argc) {
+      use_graph = (std::atoi(argv[++i]) != 0);
+    }
+  }
+  const std::string uds_base =
+      "/tmp/minicomm_bench_" + std::to_string(static_cast<long>(::getpid()));
+  pid_t pids[minicomm::kMaxRanks]{};
+  for (int r = 0; r < world_size; ++r) {
+    const pid_t pid = ::fork();
+    if (pid < 0) return 1;
+    if (pid == 0) run_rank(r, world_size, mode, use_graph, uds_base);
+    pids[r] = pid;
+  }
+  int fails = 0;
+  for (int r = 0; r < world_size; ++r) {
+    int st = 0;
+    if (::waitpid(pids[r], &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+      std::fprintf(stderr, "[bench] rank %d failed (status=0x%x)\n", r, st);
+      ++fails;
+    }
+  }
+  return fails == 0 ? 0 : 1;
+}

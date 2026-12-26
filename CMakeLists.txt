@@ -102,6 +102,17 @@ minicomm_add_test(test_simple_graph tests/test_simple_graph.cu)
 minicomm_add_test(test_ll_protocol tests/test_ll_protocol.cu)
 minicomm_add_test(test_all_to_all tests/test_all_to_all.cu)
 
+find_path(NCCL_INCLUDE_DIR nccl.h)
+find_library(NCCL_LIBRARY nccl)
+if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+  add_executable(bench_vs_nccl tests/bench_vs_nccl.cu)
+  target_include_directories(bench_vs_nccl PRIVATE "${NCCL_INCLUDE_DIR}")
+  target_link_libraries(bench_vs_nccl PRIVATE minicomm "${NCCL_LIBRARY}")
+  target_compile_options(bench_vs_nccl PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+endif()
+
 set(_cage_cuda_inc_args "")
 foreach(_inc IN LISTS CUDAToolkit_INCLUDE_DIRS)
   list(APPEND _cage_cuda_inc_args "--cuda-include" "${_inc}")
