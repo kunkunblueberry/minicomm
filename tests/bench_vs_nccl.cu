@@ -226,7 +226,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
 
 void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
                       minicomm::Bootstrap& boot, ncclComm_t nccl_comm, cudaStream_t stream,
-                      bool use_graph) {
+                      bool use_graph, void** out_ext_src) {
   const std::size_t io_bytes = static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes;
   const std::size_t ll_stride = minicomm::ll_buffer_bytes(minicomm::kAllToAllLlMaxBytes);
   const std::size_t ll_total = 2 * static_cast<std::size_t>(world_size) * ll_stride;
@@ -234,26 +234,31 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
   void* d_src = nullptr;
   void* d_dst = nullptr;
   CUDA_CHECK(cudaMalloc(&d_src, io_bytes));
+  *out_ext_src = d_src;
   CUDA_CHECK(cudaMalloc(&d_dst, io_bytes));
   CUDA_CHECK(cudaMemsetAsync(d_src, 0x11 + rank, io_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(d_dst, 0x00, io_bytes, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
+  const int src_id = res.register_buffer(d_src, io_bytes);
+  const auto src_v = res.buffer_view(src_id);
 
   const int data_id =
       res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes);
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+  const int direct_ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int ll_id = res.alloc_buffer(ll_total);
 
   const auto simple_ch = minicomm::make_channel_view(
       res.buffer_view(data_id), res.buffer_view(ctrl_id), kMaxA2aPeerBytes, /*depth=*/2);
   const auto ll_v = res.buffer_view(ll_id);
   const auto cc = minicomm::make_collective_channel(res, simple_ch, &ll_v, ll_stride, stream);
+  const auto direct_ch = minicomm::make_direct_all_to_all(src_v, res.buffer_view(direct_ctrl_id));
 
   const std::size_t peer_sizes[] = {4096, 65536, 1u << 20, 16u << 20};
   if (rank == 0) {
     std::printf("\n=== ALL-TO-ALL W=%d (%s) ===\n", world_size, use_graph ? "CUDA Graph" : "Eager");
-    std::printf("%-10s | %9s %10s | %9s %10s | %9s\n", "PeerBytes", "NCCL us", "NCCL remBW",
-                "MC us", "MC remBW", "MC/NCCL");
+    std::printf("%-10s | %9s %10s | %9s %10s | %9s %10s | %9s\n", "PeerBytes", "NCCL us",
+                "NCCL remBW", "Stage us", "Stage BW", "Direct us", "Direct BW", "Dir/NCCL");
   }
 
   for (std::size_t pb : peer_sizes) {
@@ -275,19 +280,23 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
       minicomm::launch_all_to_all(cc, d_src, d_dst, pb, stream, kTimeoutNs);
     });
 
+    const double dir_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs);
+    });
+
     const double remote_gb =
         static_cast<double>(world_size - 1) * static_cast<double>(pb) / 1e9;
     const double nccl_bw = remote_gb / (nccl_us * 1e-6);
     const double mc_bw = remote_gb / (mc_us * 1e-6);
+    const double dir_bw = remote_gb / (dir_us * 1e-6);
     if (rank == 0) {
-      std::printf("%-10zu | %9.2f %8.1f GB | %9.2f %8.1f GB | %8.1f%%\n", pb, nccl_us, nccl_bw,
-                  mc_us, mc_bw, (mc_bw / nccl_bw) * 100.0);
+      std::printf("%-10zu | %9.2f %8.1f GB | %9.2f %8.1f GB | %9.2f %8.1f GB | %8.1f%%\n", pb,
+                  nccl_us, nccl_bw, mc_us, mc_bw, dir_us, dir_bw, (dir_bw / nccl_bw) * 100.0);
       std::fflush(stdout);
     }
   }
 
   CUDA_CHECK(cudaFree(d_dst));
-  CUDA_CHECK(cudaFree(d_src));
 }
 
 void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
@@ -312,14 +321,16 @@ void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
   if ((mode == "p2p" || mode == "all") && world_size == 2) {
     bench_p2p_2gpu(rank, res, boot, nccl_comm, stream);
   }
+  void* ext_src = nullptr;
   if (mode == "a2a" || mode == "all") {
-    bench_all_to_all(rank, world_size, res, boot, nccl_comm, stream, use_graph);
+    bench_all_to_all(rank, world_size, res, boot, nccl_comm, stream, use_graph, &ext_src);
   }
 
   CUDA_CHECK(cudaStreamDestroy(stream));
   NCCL_CHECK(ncclCommDestroy(nccl_comm));
   boot.close();
   res.destroy();
+  if (ext_src != nullptr) CUDA_CHECK(cudaFree(ext_src));
   std::exit(0);
 }
 
