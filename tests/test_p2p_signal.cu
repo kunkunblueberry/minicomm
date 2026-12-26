@@ -115,7 +115,7 @@ void run_rank(int rank, const std::string& uds_path) {
   if (cudaStreamCreate(&stream) != cudaSuccess ||
       cudaMalloc(&d_errors, sizeof(int)) != cudaSuccess ||
       cudaMalloc(&d_bench_ns, sizeof(std::uint64_t)) != cudaSuccess ||
-      cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess ||
+      cudaMemsetAsync(d_errors, 0xFF, sizeof(int), stream) != cudaSuccess ||
       cudaMemsetAsync(d_bench_ns, 0, sizeof(std::uint64_t), stream) != cudaSuccess ||
       cudaStreamSynchronize(stream) != cudaSuccess) {
     std::exit(2);
@@ -140,8 +140,11 @@ void run_rank(int rank, const std::string& uds_path) {
 
   int h_errors = -1;
   std::uint64_t h_bench_ns = 0;
+  std::uint64_t h_final_sig = 0;
   if (cudaMemcpy(&h_errors, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
       cudaMemcpy(&h_bench_ns, d_bench_ns, sizeof(std::uint64_t), cudaMemcpyDeviceToHost) !=
+          cudaSuccess ||
+      cudaMemcpy(&h_final_sig, ctrl_v.ptrs[rank], sizeof(std::uint64_t), cudaMemcpyDeviceToHost) !=
           cudaSuccess) {
     std::exit(6);
   }
@@ -151,8 +154,13 @@ void run_rank(int rank, const std::string& uds_path) {
   cudaStreamDestroy(stream);
   res.destroy();
 
-  if (h_errors != 0) {
-    std::fprintf(stderr, "rank %d: ordering verification failed with %d errors\n", rank, h_errors);
+  constexpr std::uint64_t kExpectedFinalSeq =
+      static_cast<std::uint64_t>(kOrderingRounds + kWarmupRounds + kBenchRounds);
+  if (h_errors != 0 || h_final_sig != kExpectedFinalSeq || (rank == 0 && h_bench_ns == 0)) {
+    std::fprintf(stderr, "rank %d: verify failed (errors=%d, final_sig=%llu/%llu, bench_ns=%llu)\n",
+                 rank, h_errors, static_cast<unsigned long long>(h_final_sig),
+                 static_cast<unsigned long long>(kExpectedFinalSeq),
+                 static_cast<unsigned long long>(h_bench_ns));
     std::exit(7);
   }
 

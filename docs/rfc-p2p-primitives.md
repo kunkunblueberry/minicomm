@@ -15,8 +15,8 @@
 
 | 原语 | 适用场景 | 底层实现方式 | 原子性与内存序保障 |
 | --- | --- | --- | --- |
-| `signal_sys(remote_sig, val)` | 跨卡通知 / 槽位归还 | `__threadfence_system()` + PTX `st.release.sys.global.u64` | 此前 NVLink 写严格先于 `val` 可见；每条有向边单写者 |
-| `wait_sys(local_sig, target)` | 等待到达 / 等待槽位可用 | 自旋 PTX `ld.acquire.sys.global.u64` 直到 `>= target` | 看到 `target` 严格先于后续数据读取；64B 缓存行对齐 |
+| `signal_sys(remote_sig, val)` | 跨卡通知 / 槽位归还 | PTX `st.release.sys.global.u64`（同线程前序写直接释放；多 CTA 需先汇合） | 此前 NVLink 写严格先于 `val` 可见；每条有向边单写者 |
+| `wait_sys(local_sig, target)` | 等待到达 / 等待槽位可用 | 本地紧轮询 PTX `ld.acquire.sys.global.u64` 直到 `>= target` | 看到 `target` 严格先于后续数据读取；128B L2 缓存行对齐 |
 | `put_bytes(dst, src, bytes, tid, nthreads)` | 主力 Push 数据搬运 | 16B `uint4` 向量化主循环 + 非对齐首尾安全兜底 | 线程分段无锁协作；`bytes == 0` 零操作返回 |
 | `get_bytes(dst, src, bytes, tid, nthreads)` | 对称 Pull 搬运与对比 | 对称 `uint4` 远端读 + 非对齐首尾兜底 | 同上；用于 `lyx` 同台对比 Push vs Pull |
 | `put_with_signal(ch, dst_off, src_off, bytes, seq)` | 小包单 CTA 融合发送 | 单 CTA `put_bytes` → `__syncthreads()` → lane 0 `signal_sys` | 块内汇合后再系统级发布，省去核边界开销 |
@@ -27,7 +27,7 @@
 
 | PR | 单一功能 | 预计体量 | 交付内容 | `lyx` 实机验收与防假绿 |
 | --- | --- | --- | --- | --- |
-| **PR #4** | 系统级内存序信号原语 | ~200 行 | `include/minicomm/p2p.cuh`：`signal_sys`、`wait_sys`、`SignalSlot` | 2 卡 0B 纯信号 Ping-Pong 最小半 RTT（µs）+ `memcheck 0 errors` |
+| **PR #4** | 系统级内存序信号原语 | ~200 行 | `include/minicomm/p2p.cuh`：`signal_sys`、`wait_sys`、`SignalSlot` | 2 卡 0B 纯信号 10,000 轮平均半 RTT（µs）+ `memcheck 0 errors` |
 | **PR #5** | Push 搬运原语（`put_bytes`） | ~250 行 | `p2p.cuh`：`put_bytes`（16B 向量化 + 非对齐首尾） | 1B/13B/4KiB/16MiB + `0xA5` 哨兵 + 2 卡 `put` 带宽（GB/s） |
 | **PR #6** | Pull 搬运原语（`get_bytes`） | ~200 行 | `p2p.cuh`：`get_bytes`（对称远端读） | 同形状非对齐 + `0xA5` 哨兵 + 2 卡 `get` vs `put` 延迟/带宽对比 |
 | **PR #7** | 小包单 CTA 融合（`put_with_signal`） | ~250 行 | `P2PChannel` POD 视图 + 单 CTA `put_with_signal` | 2 卡 8B/64B/4KiB 半 RTT 对比“分核 `put + signal`” |
