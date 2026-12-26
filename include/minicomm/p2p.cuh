@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 
 #include "minicomm/resources.hpp"
@@ -29,6 +31,18 @@ static_assert(std::is_trivially_copyable_v<P2PChannel>, "P2PChannel must be triv
 
 inline P2PChannel make_p2p_channel(const PeerBufferView& data_v, const PeerBufferView& ctrl_v,
                                    int peer, std::size_t sig_slot_index = 0) noexcept {
+  if (data_v.world_size < 1 || data_v.world_size > kMaxRanks ||
+      ctrl_v.world_size != data_v.world_size || ctrl_v.rank != data_v.rank ||
+      data_v.rank < 0 || data_v.rank >= data_v.world_size || peer < 0 ||
+      peer >= data_v.world_size || sig_slot_index >= (ctrl_v.bytes / sizeof(SignalSlot)) ||
+      data_v.ptrs[data_v.rank] == nullptr || data_v.ptrs[peer] == nullptr ||
+      ctrl_v.ptrs[data_v.rank] == nullptr || ctrl_v.ptrs[peer] == nullptr ||
+      (reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[data_v.rank]) & (alignof(SignalSlot) - 1)) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[peer]) & (alignof(SignalSlot) - 1)) != 0) {
+    std::fprintf(stderr, "[minicomm][p2p] FATAL make_p2p_channel: invalid view, peer, or slot\n");
+    std::fflush(stderr);
+    std::abort();
+  }
   auto* local_slots = static_cast<SignalSlot*>(ctrl_v.ptrs[data_v.rank]);
   auto* remote_slots = static_cast<SignalSlot*>(ctrl_v.ptrs[peer]);
   return P2PChannel{

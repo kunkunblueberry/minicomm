@@ -177,6 +177,7 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
                  static_cast<unsigned long long>(h_sig), static_cast<unsigned long long>(seq));
     std::exit(5);
   }
+  res.barrier();  // Ensure both ranks finish checking final seq before warmup publishes seq+1.
 
   if (run_bench) {
     const double f8 = bench_pingpong_us(res, ch, rank, 8, true, &seq, stream);
