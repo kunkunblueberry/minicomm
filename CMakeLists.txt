@@ -102,6 +102,7 @@ minicomm_add_test(test_simple_graph tests/test_simple_graph.cu)
 minicomm_add_test(test_ll_protocol tests/test_ll_protocol.cu)
 minicomm_add_test(test_all_to_all tests/test_all_to_all.cu)
 minicomm_add_test(test_direct_a2a tests/test_direct_a2a.cu)
+minicomm_add_test(test_moe_meta tests/test_moe_meta.cu)
 
 find_path(NCCL_INCLUDE_DIR nccl.h)
 find_library(NCCL_LIBRARY nccl)
