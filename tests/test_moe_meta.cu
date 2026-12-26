@@ -115,15 +115,25 @@ int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& 
     int* d_topk = nullptr;
     int* d_num = nullptr;
     void* d_plan = nullptr;
-    const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(cfg);
+    // Allocate extra backing capacity (68 tokens) & prefill valid distinct experts so T=65
+    // traps strictly on the T > M check rather than expert OOB or illegal memory access.
+    constexpr int kBackingTokens = 68;
+    const std::size_t plan_bytes =
+        minicomm::moe_route_plan_bytes(minicomm::MoEConfig{8, 0, 256, 8, 7168, kBackingTokens});
     if (cudaStreamCreate(&stream) != cudaSuccess ||
-        cudaMalloc(&d_topk, 64 * 8 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&d_topk, kBackingTokens * 8 * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_num, sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_plan, plan_bytes) != cudaSuccess) {
       std::exit(2);
     }
+    std::vector<int> init_topk(kBackingTokens * 8);
+    for (int t = 0; t < kBackingTokens; ++t) {
+      for (int k = 0; k < 8; ++k) init_topk[t * 8 + k] = k;
+    }
     const auto plan = minicomm::make_moe_route_plan(cfg, d_plan, plan_bytes);
     if (cudaMemcpy(d_num, &bad_num_tokens, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_topk, init_topk.data(), init_topk.size() * sizeof(int),
+                   cudaMemcpyHostToDevice) != cudaSuccess ||
         (!bad_topk.empty() &&
          cudaMemcpy(d_topk, bad_topk.data(), bad_topk.size() * sizeof(int),
                     cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -131,7 +141,12 @@ int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& 
     }
     minicomm::launch_moe_route_plan(cfg, d_topk, d_num, plan, stream);
     const cudaError_t err = cudaStreamSynchronize(stream);
-    std::exit(err != cudaSuccess ? 0 : 99);
+    if (err != cudaErrorLaunchFailure) {
+      std::fprintf(stderr, "[moe_meta] trap %s got err=%d (%s), expected cudaErrorLaunchFailure\n",
+                   name, int(err), cudaGetErrorName(err));
+      std::exit(99);
+    }
+    std::exit(0);
   }
   int st = 0;
   if (::waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
@@ -266,7 +281,8 @@ int main(int argc, char** argv) {
   if (fails == 0) {
     std::printf(
         "[moe_meta] PASS (W=8 E=256 K=8 H=7168 M=512: T=0/1/512 dedup CPU oracle + dynamic-T "
-        "frozen Graph + 4 trap/abort negative tests)\n");
+        "frozen Graph %s)\n",
+        run_abort_tests ? "+ 4 trap/abort negative tests" : "(abort/trap tests skipped)");
   }
   return fails == 0 ? 0 : 1;
 }

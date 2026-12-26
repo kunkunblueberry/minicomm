@@ -34,7 +34,8 @@ inline void validate_moe_config(const MoEConfig& cfg) noexcept {
   const bool ok = (cfg.world_size >= 1 && cfg.world_size <= kMaxRanks && cfg.rank >= 0 &&
                    cfg.rank < cfg.world_size && cfg.num_experts > 0 &&
                    (cfg.num_experts % cfg.world_size) == 0 && cfg.top_k >= 1 &&
-                   cfg.top_k <= kMaxMoETopK && cfg.hidden_dim > 0 && (cfg.hidden_dim % 8) == 0 &&
+                   cfg.top_k <= kMaxMoETopK && cfg.top_k <= cfg.num_experts &&
+                   cfg.hidden_dim > 0 && (cfg.hidden_dim % 8) == 0 &&
                    cfg.max_tokens_per_rank > 0);
   if (!ok) {
     std::fprintf(stderr,
@@ -94,7 +95,10 @@ inline MoERoutePlan make_moe_route_plan(const MoEConfig& cfg, void* dev_buf,
 __global__ inline void moe_build_route_plan_kernel(MoEConfig cfg, const int* __restrict__ topk_idx,
                                                    const int* __restrict__ d_num_tokens,
                                                    MoERoutePlan plan) {
-  if (gridDim.x != 1 || blockDim.y != 1 || blockDim.z != 1) __trap();
+  if (gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1 || blockDim.y != 1 || blockDim.z != 1 ||
+      static_cast<int>(blockDim.x) < cfg.world_size) {
+    __trap();
+  }
 
   __shared__ int s_num_tokens;
   if (threadIdx.x == 0) {
@@ -114,11 +118,11 @@ __global__ inline void moe_build_route_plan_kernel(MoEConfig cfg, const int* __r
   const int e_per_rank = e_total / ws;
   const int max_m = cfg.max_tokens_per_rank;
 
-  for (int t = static_cast<int>(threadIdx.x); t < num_tokens;
-       t += static_cast<int>(blockDim.x)) {
+  const std::size_t n_tok = static_cast<std::size_t>(num_tokens);
+  for (std::size_t t = threadIdx.x; t < n_tok; t += blockDim.x) {
     int seen[kMaxMoETopK];
     std::uint32_t rank_mask = 0u;
-    const int* row = topk_idx + static_cast<std::size_t>(t) * static_cast<std::size_t>(k_top);
+    const int* row = topk_idx + t * static_cast<std::size_t>(k_top);
     for (int k = 0; k < k_top; ++k) {
       const int eid = row[k];
       if (eid < 0 || eid >= e_total) __trap();
@@ -130,12 +134,12 @@ __global__ inline void moe_build_route_plan_kernel(MoEConfig cfg, const int* __r
       rank_mask |= (1u << static_cast<unsigned>(dst));
     }
 
-    int* dst_slots = plan.token_dst_slot + static_cast<std::size_t>(t) * static_cast<std::size_t>(ws);
+    int* dst_slots = plan.token_dst_slot + t * static_cast<std::size_t>(ws);
     for (int dst = 0; dst < ws; ++dst) {
       if ((rank_mask & (1u << static_cast<unsigned>(dst))) != 0u) {
         const int slot = atomicAdd(&plan.send_counts[dst], 1);
         plan.send_token_idx[static_cast<std::size_t>(dst) * static_cast<std::size_t>(max_m) +
-                            static_cast<std::size_t>(slot)] = t;
+                            static_cast<std::size_t>(slot)] = static_cast<int>(t);
         dst_slots[dst] = slot;
       } else {
         dst_slots[dst] = -1;
