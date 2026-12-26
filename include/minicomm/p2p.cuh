@@ -53,19 +53,18 @@ __device__ __forceinline__ void wait_sys(const std::uint64_t* local_sig, std::ui
   }
 }
 
-// Cooperative Push data movement primitive (local -> remote or local -> local).
-// Uses 16B `uint4` vectorized stores when `(dst & 15) == (src & 15)`, 4B `uint32_t` when
-// `(dst & 3) == (src & 3)`, and 1B `uint8_t` otherwise. Unaligned head/tail bytes are handled
-// exclusively by unique global thread `tid == 0`.
-__device__ __forceinline__ void put_bytes(void* __restrict__ remote_dst,
-                                          const void* __restrict__ local_src,
-                                          std::size_t bytes,
-                                          std::uint32_t tid,
-                                          std::uint32_t nthreads) {
-  if (bytes == 0) return;
+// Shared cooperative copy core for non-overlapping `[dst, dst+bytes)` and `[src, src+bytes)`.
+// Requires `nthreads > 0` and unique global `tid` in `[0, nthreads)`; `tid == 0` handles unaligned
+// head/tail bytes.
+__device__ __forceinline__ void copy_bytes_coop(void* __restrict__ dst_ptr,
+                                                const void* __restrict__ src_ptr,
+                                                std::size_t bytes,
+                                                std::uint32_t tid,
+                                                std::uint32_t nthreads) {
+  if (bytes == 0 || nthreads == 0) return;
 
-  auto* dst = static_cast<std::uint8_t*>(remote_dst);
-  const auto* src = static_cast<const std::uint8_t*>(local_src);
+  auto* dst = static_cast<std::uint8_t*>(dst_ptr);
+  const auto* src = static_cast<const std::uint8_t*>(src_ptr);
   const std::uintptr_t d_addr = reinterpret_cast<std::uintptr_t>(dst);
   const std::uintptr_t s_addr = reinterpret_cast<std::uintptr_t>(src);
 
@@ -112,6 +111,24 @@ __device__ __forceinline__ void put_bytes(void* __restrict__ remote_dst,
   for (std::size_t i = tid; i < bytes; i += nthreads) {
     dst[i] = src[i];
   }
+}
+
+// Cooperative Push data movement primitive (local -> remote or local -> local).
+__device__ __forceinline__ void put_bytes(void* __restrict__ remote_dst,
+                                          const void* __restrict__ local_src,
+                                          std::size_t bytes,
+                                          std::uint32_t tid,
+                                          std::uint32_t nthreads) {
+  copy_bytes_coop(remote_dst, local_src, bytes, tid, nthreads);
+}
+
+// Cooperative Pull data movement primitive (remote -> local or local -> local).
+__device__ __forceinline__ void get_bytes(void* __restrict__ local_dst,
+                                          const void* __restrict__ remote_src,
+                                          std::size_t bytes,
+                                          std::uint32_t tid,
+                                          std::uint32_t nthreads) {
+  copy_bytes_coop(local_dst, remote_src, bytes, tid, nthreads);
 }
 
 #endif  // defined(__CUDACC__)
