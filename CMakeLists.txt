@@ -104,6 +104,7 @@ minicomm_add_test(test_all_to_all tests/test_all_to_all.cu)
 minicomm_add_test(test_direct_a2a tests/test_direct_a2a.cu)
 minicomm_add_test(test_moe_meta tests/test_moe_meta.cu)
 minicomm_add_test(test_moe_dispatch tests/test_moe_dispatch.cu)
+minicomm_add_test(test_moe_combine tests/test_moe_combine.cu)
 
 find_path(NCCL_INCLUDE_DIR nccl.h)
 find_library(NCCL_LIBRARY nccl)
