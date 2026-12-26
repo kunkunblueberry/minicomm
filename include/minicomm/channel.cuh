@@ -166,7 +166,9 @@ __global__ inline void channel_push_all_kernel(ChannelView ch, const void* local
   if (dst == me) {
     auto* dst_slice =
         static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(me) * peer_bytes;
-    put_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
+    if (dst_slice != src_slice) {
+      put_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
+    }
     return;
   }
   const std::uint64_t e = channel_current_epoch(ch);
@@ -198,12 +200,22 @@ inline void launch_simple_exchange(const ChannelView& ch, const void* local_src,
                                    std::size_t peer_bytes, cudaStream_t stream,
                                    std::uint64_t timeout_ns = 5000000000ULL,
                                    int ctas_per_peer = 8) {
-  if (peer_bytes > ch.slot_peer_stride || ctas_per_peer <= 0) {
+  if (peer_bytes > ch.slot_peer_stride || ctas_per_peer <= 0 || ctas_per_peer > 65535) {
     std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: invalid args\n");
     std::fflush(stderr);
     std::abort();
   }
   const int ws = ch.data.world_size;
+  if (peer_bytes > 0 && local_src != local_dst) {
+    const std::size_t total_io = static_cast<std::size_t>(ws) * peer_bytes;
+    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(local_src);
+    const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(local_dst);
+    if (s_lo < d_lo + total_io && d_lo < s_lo + total_io) {
+      std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: partial overlap\n");
+      std::fflush(stderr);
+      std::abort();
+    }
+  }
   if (ws > 1) {
     channel_wait_ack_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
   }
