@@ -23,8 +23,11 @@ constexpr int kGridB = 64;
 constexpr int kBlockB = 256;
 
 __device__ __forceinline__ std::uint8_t byte_pattern(std::size_t idx, std::uint32_t salt) {
-  const std::uint8_t v =
-      static_cast<std::uint8_t>(((idx * 131u) ^ (salt * 17u) ^ (idx >> 8)) & 0xFFu);
+  std::uint64_t x = static_cast<std::uint64_t>(idx) ^ (static_cast<std::uint64_t>(salt) * 0x9E3779B97F4A7C15ULL);
+  x ^= x >> 33;
+  x *= 0xFF51AFD7ED558CCDULL;
+  x ^= x >> 33;
+  const std::uint8_t v = static_cast<std::uint8_t>(x & 0xFFu);
   return (v == kCanary) ? static_cast<std::uint8_t>(v ^ 0x01u) : v;
 }
 
@@ -85,6 +88,7 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
       {15, 1, 5},
       {16, 0, 0},
       {17, 1, 2},
+      {32, 1, 1},
       {4095, 1, 1},
       {4096, 1, 5},
       {4099, 1, 2},
@@ -164,11 +168,21 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
     res.barrier();
     const auto t1 = std::chrono::steady_clock::now();
 
-    // 2) Bidirectional (rank 0 <-> rank 1 concurrently in common barrier window)
+    // 2) Bidirectional (rank 0 <-> rank 1 concurrently in common barrier window, distinct salts + verify both)
+    const std::uint32_t my_salt = static_cast<std::uint32_t>(100 + rank);
+    const std::uint32_t peer_salt = static_cast<std::uint32_t>(100 + peer);
+    fill_src_kernel<<<kGridB, kBlockB, 0, stream>>>(
+        static_cast<std::uint8_t*>(src_v.ptrs[rank]), kBenchBytes, my_salt);
     for (int i = 0; i < kWarmup; ++i) {
       put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[peer], src_v.ptrs[rank], kBenchBytes);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+    res.barrier();
+    if (cudaMemsetAsync(dst_v.ptrs[rank], kCanary, kBenchBytes, stream) != cudaSuccess ||
+        cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      std::exit(6);
+    }
     res.barrier();
 
     const auto b0 = std::chrono::steady_clock::now();
@@ -178,6 +192,17 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
     res.barrier();
     const auto b1 = std::chrono::steady_clock::now();
+
+    verify_buf_kernel<<<kGridB, kBlockB, 0, stream>>>(
+        static_cast<const std::uint8_t*>(dst_v.ptrs[rank]), kBenchBytes, 0, kBenchBytes, peer_salt,
+        d_errors);
+    int bi_err = -1;
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpy(&bi_err, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        bi_err != 0) {
+      std::fprintf(stderr, "[p2p_put] rank %d bidir verify FAIL errs=%d\n", rank, bi_err);
+      std::exit(8);
+    }
 
     if (rank == 0) {
       const double uni_s = std::chrono::duration<double>(t1 - t0).count();
