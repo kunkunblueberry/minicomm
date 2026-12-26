@@ -12,7 +12,7 @@ namespace minicomm {
 // scalar 64-bit halves:
 //   lo = data1 (bits 0..31) | (flag1 << 32)
 //   hi = data2 (bits 0..31) | (flag2 << 32)
-// Each 64-bit half is written/read via scalar `st.release.sys.global.u64` / `ld.acquire.sys.global.u64`
+// Each 64-bit half is written/read via scalar `st.relaxed.sys.global.u64` / `ld.relaxed.sys.global.u64`
 // and unpacked from the SAME load, guaranteeing zero torn-packet acceptance on SM80 even if a 16B
 // transfer splits into two 8B NVLink transactions.
 struct alignas(16) LLPacket {
@@ -25,11 +25,13 @@ static_assert(alignof(LLPacket) == 16, "LLPacket must be 16-byte aligned");
 static_assert(std::is_trivially_copyable_v<LLPacket>, "LLPacket must be trivially copyable POD");
 
 __host__ __device__ __forceinline__ std::size_t ll_packet_count(std::size_t bytes) noexcept {
-  return (bytes + 7u) >> 3;
+  return (bytes >> 3) + ((bytes & 7u) != 0u ? 1u : 0u);
 }
 
 __host__ __device__ __forceinline__ std::size_t ll_buffer_bytes(std::size_t payload_bytes) noexcept {
-  return ll_packet_count(payload_bytes) * sizeof(LLPacket);
+  const std::size_t pkts = ll_packet_count(payload_bytes);
+  constexpr std::size_t kMaxPkts = static_cast<std::size_t>(-1) / sizeof(LLPacket);
+  return (pkts > kMaxPkts) ? 0u : (pkts * sizeof(LLPacket));
 }
 
 // Monotonic 32-bit LL flag generator (never emits 0; wraps 0xFFFFFFFF -> 1).

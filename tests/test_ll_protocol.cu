@@ -200,24 +200,28 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
   }
   res.barrier();
 
-  // 2. Variable-length + unaligned tail + 0xA5 canary + 32-bit wrap-around (Long->Short->Long).
+  // 2. Variable-length + aligned & unaligned paths + 0xA5 canary + 32-bit wrap-around.
+  //    Pre-seeds Long flag=1u so stale tail packets hold flag=1 before wrap-around; without
+  //    ll_clear_packets, wrapping back to flag=1u would read stale tail data!
   struct Case {
     std::size_t bytes;
     std::uint32_t flag;
+    std::size_t align_off;
     bool clear_before;
   };
   const Case cases[] = {
-      {0, 1u, false},
-      {1, 2u, false},
-      {7, 3u, false},
-      {8, 4u, false},
-      {9, 5u, false},
-      {15, 6u, false},
-      {4095, 7u, false},
-      {4096, 8u, false},
-      {kMaxPayload, 0xFFFFFFFEu, false},  // Long near 32-bit wrap
-      {13, 0xFFFFFFFFu, false},           // Short at 0xFFFFFFFF (stale tail remains!)
-      {kMaxPayload, minicomm::ll_next_flag(0xFFFFFFFFu), true},  // Clear before wrap -> flag=1 Long
+      {0, 1u, 0, false},
+      {kMaxPayload, 1u, 0, false},        // Pre-seed Long with flag=1u (aligned 4B fast path!)
+      {1, 2u, 1, false},
+      {7, 3u, 1, false},
+      {8, 4u, 0, false},
+      {9, 5u, 1, false},
+      {15, 6u, 1, false},
+      {4095, 7u, 1, false},
+      {4096, 8u, 0, false},
+      {13, 0xFFFFFFFEu, 1, false},        // Short near 32-bit wrap (stale flag=1 tail stays!)
+      {13, 0xFFFFFFFFu, 1, false},        // Short at 0xFFFFFFFF
+      {kMaxPayload, minicomm::ll_next_flag(0xFFFFFFFFu), 0, true},  // Clear -> wrap to flag=1 Long
   };
 
   std::uint32_t salt = 1;
@@ -227,24 +231,25 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
           static_cast<minicomm::LLPacket*>(ll_v.ptrs[rank]),
           minicomm::ll_packet_count(kMaxPayload));
     }
+    const std::size_t io_off = kGuard + c.align_off;
     if (cudaMemsetAsync(d_dst, kCanary, kScratchBytes, stream) != cudaSuccess ||
         cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess) {
       std::exit(5);
     }
     if (rank == 0 && c.bytes > 0) {
-      fill_bytes_kernel<<<16, kBlock, 0, stream>>>(d_src + kGuard + 1, c.bytes, salt);
+      fill_bytes_kernel<<<16, kBlock, 0, stream>>>(d_src + io_off, c.bytes, salt);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(5);
     res.barrier();
 
     if (rank == 0) {
       ll_send_kernel<<<16, kBlock, 0, stream>>>(static_cast<minicomm::LLPacket*>(ll_v.ptrs[1]),
-                                                d_src + kGuard + 1, c.bytes, c.flag);
+                                                d_src + io_off, c.bytes, c.flag);
     } else {
-      ll_recv_kernel<<<16, kBlock, 0, stream>>>(d_dst + kGuard + 1,
+      ll_recv_kernel<<<16, kBlock, 0, stream>>>(d_dst + io_off,
                                                 static_cast<const minicomm::LLPacket*>(ll_v.ptrs[1]),
                                                 c.bytes, c.flag);
-      verify_bytes_kernel<<<16, kBlock, 0, stream>>>(d_dst, kScratchBytes, kGuard + 1, c.bytes, salt,
+      verify_bytes_kernel<<<16, kBlock, 0, stream>>>(d_dst, kScratchBytes, io_off, c.bytes, salt,
                                                      d_errors);
     }
     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
