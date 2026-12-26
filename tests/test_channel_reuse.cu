@@ -60,11 +60,20 @@ __global__ void slow_consume_and_verify_kernel(minicomm::ChannelView ch, std::ui
   if (local_err > 0) atomicAdd(out_errors, local_err);
 }
 
-// Push-only stream for deterministic depth=1 overwrite test:
-//   - Rank 0 pushes round 1 -> waits ack (if enable_wait_ack) -> pushes round 2.
-//   - Rank 1 waits ready(1) -> delays 2ms -> verifies round 1 -> sends ack(1) -> waits ready(2) -> verifies round 2.
-// Without `wait_ack`, Rank 0 immediately overwrites slot 0 with round 2 while Rank 1 is delayed,
-// deterministically corrupting Rank 1's round 1 read!
+__global__ void wait_specific_ready_kernel(minicomm::ChannelView ch, std::uint64_t target,
+                                           std::uint64_t timeout_ns) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  const int me = ch.ctrl.rank;
+  const int peer = 1 - me;
+  minicomm::wait_sys(&minicomm::channel_ctrl_ptr(ch, me)->ready[0][peer].value, target, timeout_ns);
+}
+
+// Deterministic depth=1 overwrite test (zero timing races):
+//   - When enable_wait_ack == false (mutation): Rank 0 pushes round 1 and round 2 without waiting
+//     for ack; Rank 1 waits until ready >= 2 BEFORE verifying round 1 -> deterministically sees
+//     512/512 corrupted words on round 1 and 0 errors on round 2.
+//   - When enable_wait_ack == true (safe): Rank 0 waits ack(1) before round 2; Rank 1 delays 2ms,
+//     verifies round 1 (0 errors), sends ack(1), then verifies round 2 (0 errors).
 int run_depth1_mutation_case(minicomm::CommResources& res, int rank, bool enable_wait_ack,
                              cudaStream_t stream, int* d_errors) {
   const int data_id = res.alloc_buffer(2 * kPayloadBytes);  // depth=1 * world_size=2
@@ -79,7 +88,7 @@ int run_depth1_mutation_case(minicomm::CommResources& res, int rank, bool enable
   }
   res.barrier();
 
-  constexpr std::uint64_t kSlowDelayNs = 2000000ULL;  // 2 ms
+  constexpr std::uint64_t kSlowDelayNs = 2000000ULL;
   for (int r = 0; r < 2; ++r) {
     if (rank == 0) {
       if (enable_wait_ack) {
@@ -89,9 +98,13 @@ int run_depth1_mutation_case(minicomm::CommResources& res, int rank, bool enable
       minicomm::channel_publish_ready_kernel<<<1, 32, 0, stream>>>(ch);
       minicomm::channel_advance_seq_kernel<<<1, 1, 0, stream>>>(ch);
     } else {
-      minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(ch, kTimeoutNs);
-      slow_consume_and_verify_kernel<<<1, 256, 0, stream>>>(ch, (r == 0) ? kSlowDelayNs : 0,
-                                                            d_errors);
+      if (!enable_wait_ack && r == 0) {
+        wait_specific_ready_kernel<<<1, 1, 0, stream>>>(ch, 2ULL, kTimeoutNs);
+      } else {
+        minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(ch, kTimeoutNs);
+      }
+      slow_consume_and_verify_kernel<<<1, 256, 0, stream>>>(
+          ch, (enable_wait_ack && r == 0) ? kSlowDelayNs : 0, d_errors);
       minicomm::channel_send_ack_kernel<<<1, 32, 0, stream>>>(ch);
       minicomm::channel_advance_seq_kernel<<<1, 1, 0, stream>>>(ch);
     }

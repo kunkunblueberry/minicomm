@@ -48,7 +48,8 @@ inline ChannelView make_channel_view(const PeerBufferView& data_v, const PeerBuf
                             ctrl_v.world_size == data_v.world_size &&
                             ctrl_v.rank == data_v.rank && data_v.rank >= 0 &&
                             data_v.rank < data_v.world_size);
-  bool ptrs_ok = valid_ranks && slot_peer_stride > 0 && ctrl_v.bytes >= sizeof(ChannelCtrl);
+  bool ptrs_ok =
+      valid_depth && valid_ranks && slot_peer_stride > 0 && ctrl_v.bytes >= sizeof(ChannelCtrl);
   if (ptrs_ok) {
     const std::size_t total_slots =
         static_cast<std::size_t>(depth) * static_cast<std::size_t>(data_v.world_size);
@@ -61,10 +62,18 @@ inline ChannelView make_channel_view(const PeerBufferView& data_v, const PeerBuf
         ptrs_ok = false;
         break;
       }
+      const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(data_v.ptrs[r]);
+      const std::uintptr_t d_hi = d_lo + data_v.bytes;
+      const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ctrl_v.ptrs[r]);
+      const std::uintptr_t c_hi = c_lo + ctrl_v.bytes;
+      if (d_lo < c_hi && c_lo < d_hi) {
+        ptrs_ok = false;
+        break;
+      }
     }
   }
-  if (!valid_depth || !ptrs_ok) {
-    std::fprintf(stderr, "[minicomm][channel] FATAL make_channel_view: invalid view/depth/size\n");
+  if (!ptrs_ok) {
+    std::fprintf(stderr, "[minicomm][channel] FATAL make_channel_view: invalid view/depth/overlap\n");
     std::fflush(stderr);
     std::abort();
   }
