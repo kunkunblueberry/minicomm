@@ -81,6 +81,12 @@ __global__ void fill_u8_kernel(std::uint8_t* dst, std::size_t n, std::uint8_t va
   for (std::size_t i = tid; i < n; i += stride) dst[i] = val;
 }
 
+__global__ void copy_u8_kernel(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < n; i += stride) dst[i] = src[i];
+}
+
 std::uint16_t bf16_to_u16(__nv_bfloat16 b) {
   std::uint16_t u = 0;
   std::memcpy(&u, static_cast<const void*>(&b), sizeof(u));
@@ -263,7 +269,15 @@ void run_rank(int rank, int world_size, const std::string& uds_base, bool run_be
       }
     }
 
-    // Frozen dynamic-T end-to-end Dispatch+Expert+Combine CUDA Graph (wrap +0).
+    // Frozen dynamic-T end-to-end Dispatch+Expert+Combine CUDA Graph (wrap +0) with per-round
+    // snapshot verifying even rounds stay 0xA5 (T=0) and odd rounds match scenario 2 bit-exactly.
+    std::vector<std::uint16_t> exp_full_out(static_cast<std::size_t>(max_m) * hidden_dim);
+    CUDA_OK(cudaMemcpy(exp_full_out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+
+    constexpr int kGraphRounds = 6;
+    std::uint8_t* d_snaps = nullptr;
+    CUDA_OK(cudaMalloc(&d_snaps, static_cast<std::size_t>(kGraphRounds) * out_bytes));
+
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -278,22 +292,38 @@ void run_rank(int rank, int world_size, const std::string& uds_base, bool run_be
 
     res.freeze();
     const auto wb = minicomm::wrap_stats();
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kGraphRounds; ++i) {
       fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_out), out_bytes, 0xA5u);
       set_int_kernel<<<1, 1, 0, stream>>>(d_num_tokens, (i & 1) ? max_m : 0);
       CUDA_OK(cudaGraphLaunch(graph_exec, stream));
+      copy_u8_kernel<<<32, 256, 0, stream>>>(d_snaps + static_cast<std::size_t>(i) * out_bytes,
+                                             static_cast<const std::uint8_t*>(d_out), out_bytes);
     }
     const auto wa = minicomm::wrap_stats();
     minicomm::reset_runtime_freeze_for_test();
     if (std::memcmp(&wb, &wa, sizeof(wb)) != 0) std::exit(6);
     CUDA_OK(cudaStreamSynchronize(stream));
+
+    std::vector<std::uint8_t> h_snaps(static_cast<std::size_t>(kGraphRounds) * out_bytes);
+    CUDA_OK(cudaMemcpy(h_snaps.data(), d_snaps, h_snaps.size(), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < kGraphRounds; ++i) {
+      const std::uint8_t* snap = h_snaps.data() + static_cast<std::size_t>(i) * out_bytes;
+      if ((i & 1) == 0) {
+        for (std::size_t b = 0; b < out_bytes; ++b) {
+          if (snap[b] != 0xA5u) std::exit(7);
+        }
+      } else {
+        if (std::memcmp(snap, exp_full_out.data(), out_bytes) != 0) std::exit(8);
+      }
+    }
+    cudaFree(d_snaps);
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
 
     if (rank == 0) {
       std::printf(
           "[moe_combine] PASS (W=%d, empty/hotspot/full bit-exact BF16-sim oracle, "
-          "max_fp32_err=%.5f, 6x frozen dynamic-T Graph, wrap +0)\n",
+          "rank0_max_fp32_err=%.5f, 6x verified dynamic-T Graph, wrap +0)\n",
           world_size, max_fp32_err);
       std::fflush(stdout);
     }

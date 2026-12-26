@@ -160,6 +160,8 @@ inline void launch_moe_combine(const MoECombineChannel& ch, const MoERoutePlan& 
                                const int* d_num_tokens, void* local_out, cudaStream_t stream,
                                std::uint64_t timeout_ns = 5000000000ULL) {
   if (d_num_tokens == nullptr || local_out == nullptr || plan.token_dst_slot == nullptr ||
+      (reinterpret_cast<std::uintptr_t>(d_num_tokens) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(plan.token_dst_slot) & 3u) != 0u ||
       (reinterpret_cast<std::uintptr_t>(local_out) & 15u) != 0u) {
     std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_combine: invalid args\n");
     std::fflush(stderr);
@@ -167,15 +169,28 @@ inline void launch_moe_combine(const MoECombineChannel& ch, const MoERoutePlan& 
   }
   const int me = ch.cfg.rank;
   const std::size_t out_bytes = moe_src_tokens_bytes(ch.cfg);
+  const std::size_t slot_bytes = static_cast<std::size_t>(ch.cfg.max_tokens_per_rank) *
+                                 static_cast<std::size_t>(ch.cfg.world_size) * sizeof(int);
   const std::uintptr_t o_lo = reinterpret_cast<std::uintptr_t>(local_out);
   const std::uintptr_t o_hi = o_lo + out_bytes;
-  const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]);
-  const std::uintptr_t p_lo = reinterpret_cast<std::uintptr_t>(ch.partial_out.ptrs[me]);
-  if ((o_lo < c_lo + ch.ctrl.bytes && c_lo < o_hi) ||
-      (o_lo < p_lo + ch.partial_out.bytes && p_lo < o_hi)) {
-    std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_combine: local_out overlaps IPC buf\n");
-    std::fflush(stderr);
-    std::abort();
+  const std::uintptr_t forbidden_lo[4] = {
+      reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]),
+      reinterpret_cast<std::uintptr_t>(ch.partial_out.ptrs[me]),
+      reinterpret_cast<std::uintptr_t>(plan.token_dst_slot),
+      reinterpret_cast<std::uintptr_t>(d_num_tokens),
+  };
+  const std::size_t forbidden_sz[4] = {
+      ch.ctrl.bytes,
+      ch.partial_out.bytes,
+      slot_bytes,
+      sizeof(int),
+  };
+  for (int i = 0; i < 4; ++i) {
+    if (o_lo < forbidden_lo[i] + forbidden_sz[i] && forbidden_lo[i] < o_hi) {
+      std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_combine: local_out overlap\n");
+      std::fflush(stderr);
+      std::abort();
+    }
   }
 
   const int grid_ctas = (ch.cfg.max_tokens_per_rank < 96) ? ch.cfg.max_tokens_per_rank : 96;
