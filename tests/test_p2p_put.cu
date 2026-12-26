@@ -1,0 +1,228 @@
+#include "minicomm/p2p.cuh"
+#include "minicomm/resources.hpp"
+
+#include <cuda_runtime.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace {
+
+constexpr std::uint8_t kCanary = 0xA5u;
+constexpr std::size_t kGuard = 4096;
+constexpr std::size_t kBenchBytes = 16u << 20;  // 16 MiB
+constexpr std::size_t kBufBytes = kBenchBytes + 2 * kGuard;
+constexpr int kGridB = 64;
+constexpr int kBlockB = 256;
+
+__device__ __forceinline__ std::uint8_t byte_pattern(std::size_t idx, std::uint32_t salt) {
+  const std::uint8_t v =
+      static_cast<std::uint8_t>(((idx * 131u) ^ (salt * 17u) ^ (idx >> 8)) & 0xFFu);
+  return (v == kCanary) ? static_cast<std::uint8_t>(v ^ 0x01u) : v;
+}
+
+__global__ void fill_src_kernel(std::uint8_t* src, std::size_t bytes, std::uint32_t salt) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < bytes; i += stride) {
+    src[i] = byte_pattern(i, salt);
+  }
+}
+
+__global__ void put_kernel(void* remote_dst, const void* local_src, std::size_t bytes) {
+  const std::uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t nthreads = gridDim.x * blockDim.x;
+  minicomm::put_bytes(remote_dst, local_src, bytes, tid, nthreads);
+}
+
+__global__ void verify_buf_kernel(const std::uint8_t* buf, std::size_t total_bytes,
+                                  std::size_t dst_off, std::size_t bytes, std::uint32_t salt,
+                                  int* out_errors) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  int local_err = 0;
+  for (std::size_t i = tid; i < total_bytes; i += stride) {
+    const std::uint8_t expected =
+        (i >= dst_off && i < dst_off + bytes) ? byte_pattern(i - dst_off, salt) : kCanary;
+    if (buf[i] != expected) ++local_err;
+  }
+  if (local_err > 0) atomicAdd(out_errors, local_err);
+}
+
+struct CaseSpec {
+  std::size_t bytes;
+  std::size_t src_off;
+  std::size_t dst_off;
+};
+
+void run_rank(int rank, const std::string& uds_path, bool run_bench) {
+  minicomm::ResourceConfig cfg{rank, 2, rank, uds_path, 10000};
+  minicomm::CommResources res;
+  res.init(cfg);
+  const int src_id = res.alloc_buffer(kBufBytes);
+  const int dst_id = res.alloc_buffer(kBufBytes);
+  const minicomm::PeerBufferView src_v = res.buffer_view(src_id);
+  const minicomm::PeerBufferView dst_v = res.buffer_view(dst_id);
+
+  cudaStream_t stream = nullptr;
+  int* d_errors = nullptr;
+  if (cudaStreamCreate(&stream) != cudaSuccess || cudaMalloc(&d_errors, sizeof(int)) != cudaSuccess) {
+    std::exit(2);
+  }
+
+  // Test all 3 alignment paths (16B-rel, 4B-rel, 1B-rel) + edge sizes + 0xA5 guard bands.
+  const CaseSpec cases[] = {
+      {0, 0, 0},
+      {1, 1, 1},
+      {13, 1, 1},
+      {15, 1, 5},
+      {16, 0, 0},
+      {17, 1, 2},
+      {4095, 1, 1},
+      {4096, 1, 5},
+      {4099, 1, 2},
+      {kBenchBytes, 0, 0},
+  };
+
+  std::uint32_t salt = 1;
+  for (const CaseSpec& c : cases) {
+    const std::size_t check_window =
+        (c.bytes < 65536) ? (c.bytes + 2 * kGuard) : kBufBytes;
+    const std::size_t dst_pos = kGuard + c.dst_off;
+    const std::size_t src_pos = kGuard + c.src_off;
+
+    if (cudaMemsetAsync(dst_v.ptrs[rank], kCanary, check_window, stream) != cudaSuccess ||
+        cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess) {
+      std::exit(3);
+    }
+    if (rank == 0 && c.bytes > 0) {
+      fill_src_kernel<<<kGridB, kBlockB, 0, stream>>>(
+          static_cast<std::uint8_t*>(src_v.ptrs[0]) + src_pos, c.bytes, salt);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(3);
+    res.barrier();
+
+    if (rank == 0) {
+      put_kernel<<<kGridB, kBlockB, 0, stream>>>(
+          static_cast<std::uint8_t*>(dst_v.ptrs[1]) + dst_pos,
+          static_cast<const std::uint8_t*>(src_v.ptrs[0]) + src_pos, c.bytes);
+      if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+        std::exit(4);
+      }
+    }
+    res.barrier();
+
+    if (rank == 1) {
+      verify_buf_kernel<<<kGridB, kBlockB, 0, stream>>>(
+          static_cast<const std::uint8_t*>(dst_v.ptrs[1]), check_window, dst_pos, c.bytes, salt,
+          d_errors);
+      int h_err = -1;
+      if (cudaStreamSynchronize(stream) != cudaSuccess ||
+          cudaMemcpy(&h_err, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+          h_err != 0) {
+        std::fprintf(stderr, "[p2p_put] FAIL bytes=%zu src_off=%zu dst_off=%zu errs=%d\n",
+                     c.bytes, c.src_off, c.dst_off, h_err);
+        std::exit(5);
+      }
+    }
+    res.barrier();
+    ++salt;
+  }
+
+  // Benchmark: 16 MiB unidirectional & bidirectional put_bytes bandwidth (frozen launch verified).
+  if (run_bench) {
+    constexpr int kWarmup = 10;
+    constexpr int kIters = 50;
+    const int peer = 1 - rank;
+
+    // 1) Unidirectional (rank 0 -> rank 1)
+    for (int i = 0; i < kWarmup; ++i) {
+      if (rank == 0) put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[1], src_v.ptrs[0], kBenchBytes);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+    res.barrier();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    minicomm::freeze_runtime();
+    const minicomm::WrapStats wb = minicomm::wrap_stats();
+    if (rank == 0) {
+      for (int i = 0; i < kIters; ++i) {
+        put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[1], src_v.ptrs[0], kBenchBytes);
+      }
+    }
+    const minicomm::WrapStats wa = minicomm::wrap_stats();
+    minicomm::reset_runtime_freeze_for_test();
+    if (std::memcmp(&wb, &wa, sizeof(wb)) != 0) std::exit(7);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+    res.barrier();
+    const auto t1 = std::chrono::steady_clock::now();
+
+    // 2) Bidirectional (rank 0 <-> rank 1 concurrently in common barrier window)
+    for (int i = 0; i < kWarmup; ++i) {
+      put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[peer], src_v.ptrs[rank], kBenchBytes);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+    res.barrier();
+
+    const auto b0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+      put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[peer], src_v.ptrs[rank], kBenchBytes);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+    res.barrier();
+    const auto b1 = std::chrono::steady_clock::now();
+
+    if (rank == 0) {
+      const double uni_s = std::chrono::duration<double>(t1 - t0).count();
+      const double bi_s = std::chrono::duration<double>(b1 - b0).count();
+      const double uni_gbps = (static_cast<double>(kBenchBytes) * kIters) / (uni_s * 1e9);
+      const double bi_gbps = (2.0 * static_cast<double>(kBenchBytes) * kIters) / (bi_s * 1e9);
+      std::printf("[p2p_put] PASS (10 alignment/size cases 0 errors; 16MiB uni=%.1f GB/s, "
+                  "bidir_total=%.1f GB/s)\n",
+                  uni_gbps, bi_gbps);
+      std::fflush(stdout);
+    }
+  } else if (rank == 0) {
+    std::printf("[p2p_put] PASS (10 alignment/size cases 0 errors, bench skipped)\n");
+    std::fflush(stdout);
+  }
+
+  cudaFree(d_errors);
+  cudaStreamDestroy(stream);
+  res.destroy();
+  std::exit(0);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  bool run_bench = true;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--no-bench") == 0) run_bench = false;
+  }
+  const std::string uds_path =
+      "/tmp/minicomm_p2p_put_" + std::to_string(static_cast<long>(::getpid())) + ".sock";
+  pid_t pids[2]{};
+  for (int r = 0; r < 2; ++r) {
+    const pid_t pid = ::fork();
+    if (pid < 0) return 1;
+    if (pid == 0) run_rank(r, uds_path, run_bench);
+    pids[r] = pid;
+  }
+  int fails = 0;
+  for (int r = 0; r < 2; ++r) {
+    int st = 0;
+    if (::waitpid(pids[r], &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+      std::fprintf(stderr, "[p2p_put] rank %d failed (status=0x%x)\n", r, st);
+      ++fails;
+    }
+  }
+  return fails == 0 ? 0 : 1;
+}
