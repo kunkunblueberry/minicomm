@@ -100,6 +100,7 @@ minicomm_add_test(test_p2p_fused tests/test_p2p_fused.cu)
 minicomm_add_test(test_channel_reuse tests/test_channel_reuse.cu)
 minicomm_add_test(test_simple_graph tests/test_simple_graph.cu)
 minicomm_add_test(test_ll_protocol tests/test_ll_protocol.cu)
+minicomm_add_test(test_all_to_all tests/test_all_to_all.cu)
 
 set(_cage_cuda_inc_args "")
 foreach(_inc IN LISTS CUDAToolkit_INCLUDE_DIRS)
