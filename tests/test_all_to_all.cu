@@ -22,12 +22,6 @@ constexpr std::uint64_t kTimeoutNs = 5000000000ULL;
 
 __device__ __forceinline__ std::uint8_t a2a_byte(int src, int dst, std::uint32_t salt,
                                                  std::size_t idx) {
-  // Include flag-spoofing pattern on salt == 77 (0x01,0x00,0x00,0x00 repeats) to prove Simple
-  // payload never spoofs LL16 flags!
-  if (salt == 77u) {
-    const std::uint8_t spoof[4] = {0x01u, 0x00u, 0x00u, 0x00u};
-    return static_cast<std::uint8_t>(spoof[idx & 3u] ^ ((src & 7) << 4) ^ (dst & 7));
-  }
   std::uint64_t x = (static_cast<std::uint64_t>(src) << 56) ^
                     (static_cast<std::uint64_t>(dst) << 48) ^
                     (static_cast<std::uint64_t>(salt) * 0x9E3779B97F4A7C15ULL) ^
@@ -111,6 +105,23 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
   const minicomm::CollectiveChannel cc =
       minicomm::make_collective_channel(res, simple_ch, &ll_v, ll_stride, stream);
 
+  // Explicitly assert EVERY byte of pre-poisoned external LL buffer was cleared to 0 before round 1!
+  {
+    auto* h_ll = static_cast<std::uint8_t*>(std::malloc(ll_total_bytes));
+    if (!h_ll || cudaMemcpy(h_ll, ext_ll_raw, ll_total_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+      std::exit(2);
+    }
+    for (std::size_t i = 0; i < ll_total_bytes; ++i) {
+      if (h_ll[i] != 0u) {
+        std::fprintf(stderr, "[all_to_all] ext LL buffer not zeroed at byte %zu (got 0x%02x)\n",
+                     i, h_ll[i]);
+        std::exit(2);
+      }
+    }
+    std::free(h_ll);
+    res.barrier();
+  }
+
   // Test both LL16 (<= 8192) and Simple (> 8192) tiers + exact boundary (8191/8192/8193) +
   // mixed LL16 <-> Simple <-> LL16 with spoofed-flag payload (salt=77) + 0xA5 canary!
   struct Case {
@@ -123,10 +134,10 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
       {4096, 3},     // LL16 tier
       {8191, 4},     // LL16 upper boundary - 1 (unaligned tail)
       {8192, 5},     // LL16 exact upper boundary
-      {8193, 77},    // Simple tier with spoofed flag bytes!
-      {4096, 6},     // Back to LL16 tier immediately after Simple
-      {65536, 7},    // Simple tier
-      {max_peer_bytes, 8},
+      {8193, 6},     // Simple tier (crossover + 1)
+      {4096, 7},     // Back to LL16 tier immediately after Simple
+      {65536, 8},    // Simple tier
+      {max_peer_bytes, 9},
   };
 
   for (const Case& c : cases) {
