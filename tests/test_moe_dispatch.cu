@@ -97,6 +97,32 @@ __global__ void set_int_kernel(int* dst, int val) {
   if (blockIdx.x == 0 && threadIdx.x == 0) *dst = val;
 }
 
+__global__ void fill_u8_kernel(std::uint8_t* dst, std::size_t n, std::uint8_t val) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < n; i += stride) dst[i] = val;
+}
+
+__global__ void snapshot_round_kernel(const int* recv_counts, const std::uint16_t* recv_tokens,
+                                      int ws, int max_m, int h, int round_idx,
+                                      int* out_round_counts, std::uint32_t* out_round_checksum) {
+  if (blockIdx.x != 0) return;
+  if (static_cast<int>(threadIdx.x) < ws) {
+    out_round_counts[round_idx * ws + threadIdx.x] = recv_counts[threadIdx.x];
+  }
+  if (threadIdx.x == 0) {
+    std::uint32_t sum = 0u;
+    for (int src = 0; src < ws; ++src) {
+      const int cnt = recv_counts[src];
+      for (int i = 0; i < cnt; ++i) {
+        const std::size_t base = (static_cast<std::size_t>(src) * max_m + i) * h;
+        sum += recv_tokens[base] + recv_tokens[base + h - 1];
+      }
+    }
+    out_round_checksum[round_idx] = sum;
+  }
+}
+
 void run_rank(int rank, int world_size, const std::string& uds_path) {
   minicomm::CommResources res;
   res.init(minicomm::ResourceConfig{rank, world_size, rank, uds_path, 15000});
@@ -239,7 +265,30 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
     }
   }
 
-  // Frozen dynamic-T CUDA Graph replay (T=0 -> T=max_m -> T=0) with wrap_stats +0!
+  // Frozen dynamic-T CUDA Graph replay (10 alternating T=0 / T=max_m rounds) with per-round
+  // canary reset + device snapshot of per-source counts & payload checksum (wrap_stats +0).
+  // Capture expected counts & checksum from scenario 2 (currently loaded in d_topk/src_tokens).
+  std::vector<int> exp_full_rc(world_size);
+  std::uint32_t exp_full_cksum = 0u;
+  {
+    std::vector<std::uint16_t> h_rt(static_cast<std::size_t>(world_size) * max_m * hidden_dim);
+    CUDA_OK(cudaMemcpy(exp_full_rc.data(), d_recv_counts, world_size * sizeof(int),
+                       cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(h_rt.data(), d_recv_tokens, recv_tok_bytes, cudaMemcpyDeviceToHost));
+    for (int src = 0; src < world_size; ++src) {
+      for (int i = 0; i < exp_full_rc[src]; ++i) {
+        const std::size_t base = (static_cast<std::size_t>(src) * max_m + i) * hidden_dim;
+        exp_full_cksum += h_rt[base] + h_rt[base + hidden_dim - 1];
+      }
+    }
+  }
+
+  constexpr int kGraphRounds = 10;
+  int* d_round_counts = nullptr;
+  std::uint32_t* d_round_cksum = nullptr;
+  CUDA_OK(cudaMalloc(&d_round_counts, static_cast<std::size_t>(kGraphRounds) * world_size * sizeof(int)));
+  CUDA_OK(cudaMalloc(&d_round_cksum, static_cast<std::size_t>(kGraphRounds) * sizeof(std::uint32_t)));
+
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t graph_exec = nullptr;
   CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -251,22 +300,38 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
 
   res.freeze();
   const auto wb = minicomm::wrap_stats();
-  for (int i = 0; i < 10; ++i) {
+  for (int i = 0; i < kGraphRounds; ++i) {
+    fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_recv_tokens),
+                                           recv_tok_bytes, 0xA5u);
     set_int_kernel<<<1, 1, 0, stream>>>(d_num_tokens, (i & 1) ? max_m : 0);
     CUDA_OK(cudaGraphLaunch(graph_exec, stream));
+    snapshot_round_kernel<<<1, 32, 0, stream>>>(
+        d_recv_counts, static_cast<const std::uint16_t*>(d_recv_tokens), world_size, max_m,
+        hidden_dim, i, d_round_counts, d_round_cksum);
   }
   const auto wa = minicomm::wrap_stats();
   minicomm::reset_runtime_freeze_for_test();
   if (std::memcmp(&wb, &wa, sizeof(wb)) != 0) std::exit(6);
   CUDA_OK(cudaStreamSynchronize(stream));
 
-  // Last Graph replay had i=9 -> T=max_m on all ranks; verify recv_counts > 0 on rank 0.
-  std::vector<int> h_rc_g(world_size);
-  CUDA_OK(cudaMemcpy(h_rc_g.data(), d_recv_counts, world_size * sizeof(int),
+  std::vector<int> h_round_rc(static_cast<std::size_t>(kGraphRounds) * world_size);
+  std::vector<std::uint32_t> h_round_cksum(kGraphRounds);
+  CUDA_OK(cudaMemcpy(h_round_rc.data(), d_round_counts, h_round_rc.size() * sizeof(int),
                      cudaMemcpyDeviceToHost));
-  int total_g = 0;
-  for (int s = 0; s < world_size; ++s) total_g += h_rc_g[s];
-  if (total_g <= 0) std::exit(7);
+  CUDA_OK(cudaMemcpy(h_round_cksum.data(), d_round_cksum,
+                     h_round_cksum.size() * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < kGraphRounds; ++i) {
+    const bool is_full = (i & 1) != 0;
+    for (int src = 0; src < world_size; ++src) {
+      const int exp_c = is_full ? exp_full_rc[src] : 0;
+      if (h_round_rc[i * world_size + src] != exp_c) std::exit(7);
+    }
+    const std::uint32_t exp_sum = is_full ? exp_full_cksum : 0u;
+    if (h_round_cksum[i] != exp_sum) std::exit(8);
+  }
+
+  cudaFree(d_round_cksum);
+  cudaFree(d_round_counts);
 
   cudaGraphExecDestroy(graph_exec);
   cudaGraphDestroy(graph);

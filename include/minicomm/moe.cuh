@@ -294,7 +294,9 @@ __global__ inline void moe_dispatch_ready_kernel(MoEDispatchChannel ch, MoERoute
     const int cnt = m_counts[dst];
     const std::size_t base = static_cast<std::size_t>(dst) * static_cast<std::size_t>(max_m);
     for (int i = static_cast<int>(threadIdx.x); i < cnt; i += static_cast<int>(blockDim.x)) {
-      m_idx[base + static_cast<std::size_t>(i)] = plan.send_token_idx[base + static_cast<std::size_t>(i)];
+      const int tok = plan.send_token_idx[base + static_cast<std::size_t>(i)];
+      if (tok < 0 || tok >= num_tokens) __trap();
+      m_idx[base + static_cast<std::size_t>(i)] = tok;
     }
   }
   const std::size_t tk_total = static_cast<std::size_t>(num_tokens) * static_cast<std::size_t>(k_top);
@@ -392,25 +394,52 @@ inline void launch_moe_dispatch(const MoEDispatchChannel& ch, const MoERoutePlan
   if (topk_idx == nullptr || topk_weights == nullptr || d_num_tokens == nullptr ||
       recv.recv_counts == nullptr || recv.recv_tokens == nullptr ||
       recv.recv_topk_idx == nullptr || recv.recv_topk_weights == nullptr ||
-      (reinterpret_cast<std::uintptr_t>(recv.recv_tokens) & 15u) != 0u) {
+      (reinterpret_cast<std::uintptr_t>(recv.recv_counts) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(recv.recv_tokens) & 15u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(recv.recv_topk_idx) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(recv.recv_topk_weights) & 3u) != 0u) {
     std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: invalid args\n");
     std::fflush(stderr);
     std::abort();
   }
   const int me = ch.cfg.rank;
   const int ws = ch.cfg.world_size;
-  const std::size_t recv_bytes = moe_recv_tokens_bytes(ch.cfg);
-  const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(recv.recv_tokens);
-  const std::uintptr_t d_hi = d_lo + recv_bytes;
-  const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(ch.src_tokens.ptrs[me]);
-  const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]);
-  const std::uintptr_t m_lo = reinterpret_cast<std::uintptr_t>(ch.meta.ptrs[me]);
-  if ((d_lo < s_lo + ch.src_tokens.bytes && s_lo < d_hi) ||
-      (d_lo < c_lo + ch.ctrl.bytes && c_lo < d_hi) ||
-      (d_lo < m_lo + ch.meta.bytes && m_lo < d_hi)) {
-    std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv_tokens overlap\n");
-    std::fflush(stderr);
-    std::abort();
+  const std::size_t recv_k_bytes = static_cast<std::size_t>(ws) *
+                                   static_cast<std::size_t>(ch.cfg.max_tokens_per_rank) *
+                                   static_cast<std::size_t>(ch.cfg.top_k) * sizeof(int);
+  const std::uintptr_t out_lo[4] = {
+      reinterpret_cast<std::uintptr_t>(recv.recv_counts),
+      reinterpret_cast<std::uintptr_t>(recv.recv_tokens),
+      reinterpret_cast<std::uintptr_t>(recv.recv_topk_idx),
+      reinterpret_cast<std::uintptr_t>(recv.recv_topk_weights),
+  };
+  const std::size_t out_sz[4] = {
+      static_cast<std::size_t>(ws) * sizeof(int),
+      moe_recv_tokens_bytes(ch.cfg),
+      recv_k_bytes,
+      recv_k_bytes,
+  };
+  const std::uintptr_t ipc_lo[3] = {
+      reinterpret_cast<std::uintptr_t>(ch.src_tokens.ptrs[me]),
+      reinterpret_cast<std::uintptr_t>(ch.ctrl.ptrs[me]),
+      reinterpret_cast<std::uintptr_t>(ch.meta.ptrs[me]),
+  };
+  const std::size_t ipc_sz[3] = {ch.src_tokens.bytes, ch.ctrl.bytes, ch.meta.bytes};
+  for (int a = 0; a < 4; ++a) {
+    for (int b = a + 1; b < 4; ++b) {
+      if (out_lo[a] < out_lo[b] + out_sz[b] && out_lo[b] < out_lo[a] + out_sz[a]) {
+        std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv outputs overlap\n");
+        std::fflush(stderr);
+        std::abort();
+      }
+    }
+    for (int c = 0; c < 3; ++c) {
+      if (out_lo[a] < ipc_lo[c] + ipc_sz[c] && ipc_lo[c] < out_lo[a] + out_sz[a]) {
+        std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv overlaps IPC buf\n");
+        std::fflush(stderr);
+        std::abort();
+      }
+    }
   }
 
   const int ctas_per_peer = (96 / ws > 0) ? (96 / ws) : 1;
