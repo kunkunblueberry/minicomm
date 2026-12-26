@@ -139,7 +139,7 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
     res.barrier();
 
     auto bench_pair = [&](bool is_get, double* uni_gbps, double* bi_gbps) {
-      // Unidirectional: rank 1 pulls from rank 0 (or rank 0 pushes to rank 1)
+      // Unidirectional: warmup -> reset dst -> frozen timed window -> verify rank 1 dst
       for (int i = 0; i < kWarmup; ++i) {
         if (is_get && rank == 1) {
           get_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[1], src_v.ptrs[0], kBenchBytes);
@@ -148,6 +148,14 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
         }
       }
       if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
+      res.barrier();
+      if (rank == 1) {
+        if (cudaMemsetAsync(dst_v.ptrs[1], kCanary, kBenchBytes, stream) != cudaSuccess ||
+            cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+          std::exit(6);
+        }
+      }
       res.barrier();
 
       const auto t0 = std::chrono::steady_clock::now();
@@ -167,7 +175,22 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
       res.barrier();
       const auto t1 = std::chrono::steady_clock::now();
 
-      // Bidirectional: warmup -> reset dst -> timed window -> verify both ranks
+      if (rank == 1) {
+        verify_buf_kernel<<<kGridB, kBlockB, 0, stream>>>(
+            static_cast<const std::uint8_t*>(dst_v.ptrs[1]), kBenchBytes, 0, kBenchBytes,
+            peer_salt, d_errors);
+        int uni_err = -1;
+        if (cudaStreamSynchronize(stream) != cudaSuccess ||
+            cudaMemcpy(&uni_err, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            uni_err != 0) {
+          std::fprintf(stderr, "[p2p_get] uni verify FAIL (is_get=%d, errs=%d)\n",
+                       is_get ? 1 : 0, uni_err);
+          std::exit(8);
+        }
+      }
+      res.barrier();
+
+      // Bidirectional: warmup -> reset dst -> frozen timed window -> verify both ranks
       for (int i = 0; i < kWarmup; ++i) {
         if (is_get) {
           get_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[rank], src_v.ptrs[peer], kBenchBytes);
@@ -185,6 +208,8 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
       res.barrier();
 
       const auto b0 = std::chrono::steady_clock::now();
+      minicomm::freeze_runtime();
+      const minicomm::WrapStats bwb = minicomm::wrap_stats();
       for (int i = 0; i < kIters; ++i) {
         if (is_get) {
           get_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[rank], src_v.ptrs[peer], kBenchBytes);
@@ -192,6 +217,9 @@ void run_rank(int rank, const std::string& uds_path, bool run_bench) {
           put_kernel<<<kGridB, kBlockB, 0, stream>>>(dst_v.ptrs[peer], src_v.ptrs[rank], kBenchBytes);
         }
       }
+      const minicomm::WrapStats bwa = minicomm::wrap_stats();
+      minicomm::reset_runtime_freeze_for_test();
+      if (std::memcmp(&bwb, &bwa, sizeof(bwb)) != 0) std::exit(7);
       if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(6);
       res.barrier();
       const auto b1 = std::chrono::steady_clock::now();

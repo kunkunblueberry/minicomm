@@ -61,7 +61,8 @@ __device__ __forceinline__ void copy_bytes_coop(void* __restrict__ dst_ptr,
                                                 std::size_t bytes,
                                                 std::uint32_t tid,
                                                 std::uint32_t nthreads) {
-  if (bytes == 0 || nthreads == 0) return;
+  if (bytes == 0) return;
+  if (nthreads == 0) __trap();
 
   auto* dst = static_cast<std::uint8_t*>(dst_ptr);
   const auto* src = static_cast<const std::uint8_t*>(src_ptr);
