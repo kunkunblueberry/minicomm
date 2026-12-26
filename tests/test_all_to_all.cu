@@ -78,27 +78,38 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
 
   const std::size_t max_peer_bytes = run_bench ? kBenchPeerBytes : (256u << 10);
   const std::size_t ll_stride = minicomm::ll_buffer_bytes(minicomm::kAllToAllLlMaxBytes);
+  const std::size_t ll_total_bytes = 2 * static_cast<std::size_t>(world_size) * ll_stride;
+
+  cudaStream_t stream = nullptr;
+  std::uint8_t* d_src = nullptr;
+  std::uint8_t* d_dst = nullptr;
+  void* ext_ll_raw = nullptr;
+  int* d_errors = nullptr;
+  const std::size_t io_cap = static_cast<std::size_t>(world_size) * max_peer_bytes + 2 * kGuard;
+  if (cudaStreamCreate(&stream) != cudaSuccess || cudaMalloc(&d_src, io_cap) != cudaSuccess ||
+      cudaMalloc(&d_dst, io_cap) != cudaSuccess ||
+      cudaMalloc(&ext_ll_raw, ll_total_bytes) != cudaSuccess ||
+      cudaMalloc(&d_errors, sizeof(int)) != cudaSuccess) {
+    std::exit(2);
+  }
+  // Pre-poison externally registered LL buffer with stale `flag=1` bytes (0x01) to prove
+  // make_collective_channel clears external LL buffers before round 1!
+  if (cudaMemsetAsync(ext_ll_raw, 0x01, ll_total_bytes, stream) != cudaSuccess ||
+      cudaMemsetAsync(d_src, 0x3C, io_cap, stream) != cudaSuccess ||
+      cudaStreamSynchronize(stream) != cudaSuccess) {
+    std::exit(2);
+  }
+
   const int data_id =
       res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * max_peer_bytes);
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const int ll_id = res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * ll_stride);
+  const int ll_id = res.register_buffer(ext_ll_raw, ll_total_bytes);
 
   const minicomm::ChannelView simple_ch = minicomm::make_channel_view(
       res.buffer_view(data_id), res.buffer_view(ctrl_id), max_peer_bytes, /*depth=*/2);
   const minicomm::PeerBufferView ll_v = res.buffer_view(ll_id);
   const minicomm::CollectiveChannel cc =
-      minicomm::make_collective_channel(simple_ch, &ll_v, ll_stride);
-
-  cudaStream_t stream = nullptr;
-  std::uint8_t* d_src = nullptr;
-  std::uint8_t* d_dst = nullptr;
-  int* d_errors = nullptr;
-  const std::size_t io_cap = static_cast<std::size_t>(world_size) * max_peer_bytes + 2 * kGuard;
-  if (cudaStreamCreate(&stream) != cudaSuccess || cudaMalloc(&d_src, io_cap) != cudaSuccess ||
-      cudaMalloc(&d_dst, io_cap) != cudaSuccess ||
-      cudaMalloc(&d_errors, sizeof(int)) != cudaSuccess) {
-    std::exit(2);
-  }
+      minicomm::make_collective_channel(res, simple_ch, &ll_v, ll_stride, stream);
 
   // Test both LL16 (<= 8192) and Simple (> 8192) tiers + exact boundary (8191/8192/8193) +
   // mixed LL16 <-> Simple <-> LL16 with spoofed-flag payload (salt=77) + 0xA5 canary!
@@ -187,12 +198,25 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
     remote_bw = algbw * (static_cast<double>(world_size - 1) / world_size);
   }
 
-  // Frozen CUDA Graph replay test covering mixed LL16 (4 KiB) + Simple (16 KiB) in one Graph!
+  // Frozen CUDA Graph replay test covering mixed LL16 (4 KiB) + Simple (16 KiB) with
+  // per-op verification inside the captured Graph!
+  if (cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess) std::exit(5);
+  fill_a2a_src_kernel<<<32, 256, 0, stream>>>(d_src + kGuard, rank, world_size, 16384, 91u);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(5);
+
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t graph_exec = nullptr;
   if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) std::exit(5);
+  fill_a2a_src_kernel<<<16, 256, 0, stream>>>(d_src + kGuard, rank, world_size, 4096, 90u);
   minicomm::launch_all_to_all(cc, d_src + kGuard, d_dst + kGuard, 4096, stream, kTimeoutNs);
+  verify_a2a_dst_kernel<<<16, 256, 0, stream>>>(
+      d_dst + kGuard, static_cast<std::size_t>(world_size) * 4096, 0, rank, world_size, 4096, 90u,
+      d_errors);
+  fill_a2a_src_kernel<<<16, 256, 0, stream>>>(d_src + kGuard, rank, world_size, 16384, 91u);
   minicomm::launch_all_to_all(cc, d_src + kGuard, d_dst + kGuard, 16384, stream, kTimeoutNs);
+  verify_a2a_dst_kernel<<<16, 256, 0, stream>>>(
+      d_dst + kGuard, static_cast<std::size_t>(world_size) * 16384, 0, rank, world_size, 16384,
+      91u, d_errors);
   if (cudaStreamEndCapture(stream, &graph) != cudaSuccess ||
       cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
     std::exit(5);
@@ -205,7 +229,12 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
   }
   const minicomm::WrapStats wa = minicomm::wrap_stats();
   minicomm::reset_runtime_freeze_for_test();
-  if (std::memcmp(&wb, &wa, sizeof(wb)) != 0 || cudaStreamSynchronize(stream) != cudaSuccess) {
+  int g_err = -1;
+  if (std::memcmp(&wb, &wa, sizeof(wb)) != 0 || cudaStreamSynchronize(stream) != cudaSuccess ||
+      cudaMemcpy(&g_err, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+      g_err != 0) {
+    std::fprintf(stderr, "[all_to_all] W=%d rank=%d mixed Graph verify FAIL errs=%d\n", world_size,
+                 rank, g_err);
     std::exit(6);
   }
   cudaGraphExecDestroy(graph_exec);
@@ -214,12 +243,14 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
   if (rank == 0) {
     if (run_bench && world_size >= 2) {
       std::printf(
-          "[all_to_all] PASS (W=%d, 9 tier/boundary cases + mixed Graph 0 errors; 4KiB=%.2f us, "
-          "16MiB/peer algbw=%.1f GB/s, remote_bw=%.1f GB/s/rank)\n",
+          "[all_to_all] PASS (W=%d, 9 tier/boundary cases + stale-ext-LL clear + verified mixed "
+          "Graph 0 errors; 4KiB=%.2f us, 16MiB/peer algbw=%.1f GB/s, remote_bw=%.1f GB/s/rank)\n",
           world_size, lat_4k_us, algbw, remote_bw);
     } else {
-      std::printf("[all_to_all] PASS (W=%d, 9 tier/boundary cases + mixed Graph 0 errors)\n",
-                  world_size);
+      std::printf(
+          "[all_to_all] PASS (W=%d, 9 tier/boundary cases + stale-ext-LL clear + verified mixed "
+          "Graph 0 errors)\n",
+          world_size);
     }
     std::fflush(stdout);
   }
@@ -229,6 +260,7 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
   cudaFree(d_src);
   cudaStreamDestroy(stream);
   res.destroy();
+  cudaFree(ext_ll_raw);
   std::exit(0);
 }
 

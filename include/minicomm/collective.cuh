@@ -28,9 +28,20 @@ struct CollectiveChannel {
 static_assert(std::is_trivially_copyable_v<CollectiveChannel>,
               "CollectiveChannel must be trivially copyable POD");
 
-inline CollectiveChannel make_collective_channel(const ChannelView& simple_ch,
+#if defined(__CUDACC__)
+
+__global__ inline void collective_clear_ll_kernel(LLPacket* buf, std::size_t num_pkts) {
+  ll_clear_packets(buf, num_pkts, blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
+}
+
+// Cold-path constructor (must be called before `res.freeze()`):
+// Validates non-overlap & 16B alignment, deterministically clears this rank's entire LL buffer
+// (even if externally registered with stale bytes), syncs `stream`, and runs `res.barrier()` so
+// all ranks' LL slots are guaranteed zeroed before round 1 can launch.
+inline CollectiveChannel make_collective_channel(CommResources& res, const ChannelView& simple_ch,
                                                  const PeerBufferView* ll_v = nullptr,
-                                                 std::size_t ll_slot_stride = 0) noexcept {
+                                                 std::size_t ll_slot_stride = 0,
+                                                 cudaStream_t stream = nullptr) noexcept {
   CollectiveChannel cc{};
   cc.simple = simple_ch;
   cc.has_ll = false;
@@ -66,11 +77,19 @@ inline CollectiveChannel make_collective_channel(const ChannelView& simple_ch,
     cc.ll_buf = *ll_v;
     cc.ll_slot_stride = ll_slot_stride;
     cc.has_ll = true;
+
+    const std::size_t total_pkts = (total_slots * ll_slot_stride) / sizeof(LLPacket);
+    collective_clear_ll_kernel<<<16, 256, 0, stream>>>(
+        static_cast<LLPacket*>(ll_v->ptrs[ll_v->rank]), total_pkts);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+      std::fprintf(stderr, "[minicomm][collective] FATAL make_collective_channel: LL clear failed\n");
+      std::fflush(stderr);
+      std::abort();
+    }
+    res.barrier();
   }
   return cc;
 }
-
-#if defined(__CUDACC__)
 
 __device__ __forceinline__ LLPacket* collective_ll_slot_ptr(const CollectiveChannel& cc,
                                                             int target_rank, int slot,
