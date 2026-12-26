@@ -101,16 +101,16 @@ __device__ __forceinline__ LLPacket* collective_ll_slot_ptr(const CollectiveChan
                                      idx * cc.ll_slot_stride);
 }
 
-// Single-CTA fused LL16 AllToAll (1 kernel launch total):
+// Single-CTA warp-parallel LL16 AllToAll (1 kernel launch total, 256 threads = 8 warps):
 //   1) Wait ack[s][dst] >= e - depth (for e > depth).
-//   2) Push LL16 packets to all dst != me (+ local self-copy if out-of-place).
-//   3) Receive LL16 packets from all src != me, then immediately clear consumed LL packets
-//      before returning ack[s][me] = e (prevents both stale-tail & 32-bit wrap hazards).
+//   2) All `ws` peers push in parallel via `warps_per_peer = 8 / ws` warps with peer rotation.
+//   3) All `ws - 1` remote peers receive in parallel, CTA-sync once, then clear consumed LL16
+//      packets in parallel before returning ack[s][me] = e (prevents stale-tail & 32-bit wrap).
 //   4) Thread 0 advances `gpu_seq = e`.
 __global__ inline void all_to_all_ll_kernel(CollectiveChannel cc, const void* local_src,
                                             void* local_dst, std::size_t peer_bytes,
                                             std::uint64_t timeout_ns) {
-  if (gridDim.x != 1 || blockDim.y != 1 || blockDim.z != 1) __trap();
+  if (gridDim.x != 1 || blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1) __trap();
   const int me = cc.simple.data.rank;
   const int ws = cc.simple.data.world_size;
   const std::uint64_t e = channel_current_epoch(cc.simple);
@@ -124,32 +124,48 @@ __global__ inline void all_to_all_ll_kernel(CollectiveChannel cc, const void* lo
   }
   __syncthreads();
 
-  // 2. Push to all remote peers + local self-copy.
-  for (int dst = 0; dst < ws; ++dst) {
+  const int warps_per_peer = 8 / ws;
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int step = warp_id / warps_per_peer;
+  const std::uint32_t tid =
+      static_cast<std::uint32_t>(warp_id % warps_per_peer) * 32u + (threadIdx.x & 31u);
+  const std::uint32_t nthreads = static_cast<std::uint32_t>(warps_per_peer) * 32u;
+
+  // 2. Push to all remote peers + local self-copy in parallel (peer-rotated).
+  if (step < ws) {
+    const int dst = (me + step) % ws;
     const auto* src_slice =
         static_cast<const std::uint8_t*>(local_src) + static_cast<std::size_t>(dst) * peer_bytes;
     if (dst == me) {
       auto* dst_slice =
           static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(me) * peer_bytes;
       if (dst_slice != src_slice) {
-        put_bytes(dst_slice, src_slice, peer_bytes, threadIdx.x, blockDim.x);
+        put_bytes(dst_slice, src_slice, peer_bytes, tid, nthreads);
       }
     } else {
-      ll_put_packets(collective_ll_slot_ptr(cc, dst, s, me), src_slice, peer_bytes, flag,
-                     threadIdx.x, blockDim.x);
+      ll_put_packets(collective_ll_slot_ptr(cc, dst, s, me), src_slice, peer_bytes, flag, tid,
+                     nthreads);
     }
   }
+  __syncthreads();
 
-  // 3. Receive from all remote peers and clear consumed LL packets before returning ack.
+  // 3. Receive from all remote peers in parallel, sync once, then clear consumed LL packets.
   const std::size_t num_pkts = ll_packet_count(peer_bytes);
-  for (int src = 0; src < ws; ++src) {
-    if (src == me) continue;
-    LLPacket* rx_pkt = collective_ll_slot_ptr(cc, me, s, src);
-    auto* dst_slice =
-        static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
-    ll_recv_packets(dst_slice, rx_pkt, peer_bytes, flag, threadIdx.x, blockDim.x, timeout_ns);
-    __syncthreads();
-    ll_clear_packets(rx_pkt, num_pkts, threadIdx.x, blockDim.x);
+  if (step < ws) {
+    const int src = (me + step) % ws;
+    if (src != me) {
+      LLPacket* rx_pkt = collective_ll_slot_ptr(cc, me, s, src);
+      auto* dst_slice =
+          static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
+      ll_recv_packets(dst_slice, rx_pkt, peer_bytes, flag, tid, nthreads, timeout_ns);
+    }
+  }
+  __syncthreads();
+  if (step < ws) {
+    const int src = (me + step) % ws;
+    if (src != me) {
+      ll_clear_packets(collective_ll_slot_ptr(cc, me, s, src), num_pkts, tid, nthreads);
+    }
   }
   __syncthreads();
 
