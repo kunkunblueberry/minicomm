@@ -95,6 +95,7 @@ minicomm_add_test(test_smoke_vmm tests/test_smoke_vmm.cu)
 minicomm_add_test(test_vmm_adversarial tests/test_vmm_adversarial.cu)
 minicomm_add_test(test_p2p_signal tests/test_p2p_signal.cu)
 minicomm_add_test(test_p2p_put tests/test_p2p_put.cu)
+minicomm_add_test(test_p2p_get tests/test_p2p_get.cu)
 
 set(_cage_cuda_inc_args "")
 foreach(_inc IN LISTS CUDAToolkit_INCLUDE_DIRS)
