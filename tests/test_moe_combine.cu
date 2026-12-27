@@ -16,11 +16,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
 namespace {
-
 constexpr std::uint64_t kTimeoutNs = 5000000000ULL;
-
 #define CUDA_OK(expr)                                                              \
   do {                                                                             \
     if ((expr) != cudaSuccess) {                                                   \
@@ -92,7 +89,6 @@ std::uint16_t bf16_to_u16(__nv_bfloat16 b) {
   std::memcpy(&u, static_cast<const void*>(&b), sizeof(u));
   return u;
 }
-
 __nv_bfloat16 u16_to_bf16(std::uint16_t u) {
   __nv_bfloat16 b{};
   std::memcpy(static_cast<void*>(&b), &u, sizeof(b));
@@ -102,43 +98,30 @@ __nv_bfloat16 u16_to_bf16(std::uint16_t u) {
 void gen_inputs(const minicomm::CommGroup& g, const minicomm::MoEShape& s, int r, int sc,
                 int& out_T, std::vector<int>& out_topk, std::vector<float>& out_w,
                 std::vector<std::uint16_t>& out_x) {
-  const int ws = g.world_size;
-  const int e_total = s.num_experts;
-  const int e_per = e_total / ws;
-  const int k_top = s.top_k;
-  const int h = s.hidden_dim;
-
+  const int ws = g.world_size, e_total = s.num_experts, e_per = e_total / ws;
+  const int k_top = s.top_k, h = s.hidden_dim;
   out_T = (sc == 0) ? ((r == 0) ? 0 : std::min(1 + (r % 4), s.max_tokens))
                     : (sc == 1 ? std::min(16, s.max_tokens) : s.max_tokens);
   out_topk.assign(static_cast<std::size_t>(out_T) * k_top, 0);
   out_w.assign(static_cast<std::size_t>(out_T) * k_top, 0.0f);
   out_x.assign(static_cast<std::size_t>(out_T) * h, 0);
-
   for (int t = 0; t < out_T; ++t) {
     float w_sum = 0.0f;
     for (int k = 0; k < k_top; ++k) {
       int eid = (sc == 1) ? ((ws - 1) * e_per + ((t + k) % e_per))
                           : ((r * 13 + t * 7 + k * (e_total / k_top + 1)) % e_total);
-      bool dup = true;
-      while (dup) {
+      for (bool dup = true; dup;) {
         dup = false;
-        for (int j = 0; j < k; ++j) {
-          if (out_topk[t * k_top + j] == eid) {
-            eid = (eid + 1) % e_total;
-            dup = true;
-            break;
-          }
-        }
+        for (int j = 0; j < k; ++j)
+          if (out_topk[t * k_top + j] == eid) { eid = (eid + 1) % e_total; dup = true; break; }
       }
       out_topk[t * k_top + k] = eid;
       const float w = 0.05f + 0.02f * static_cast<float>((r + t + k + sc) % 11);
-      out_w[t * k_top + k] = w;
-      w_sum += w;
+      out_w[t * k_top + k] = w; w_sum += w;
     }
     for (int k = 0; k < k_top; ++k) out_w[t * k_top + k] /= w_sum;
     for (int d = 0; d < h; ++d) {
-      const float v =
-          static_cast<float>(((r * 31 + t * 7 + d * 3 + sc) % 251) - 125) * 0.03125f;
+      const float v = static_cast<float>(((r * 31 + t * 7 + d * 3 + sc) % 251) - 125) * 0.03125f;
       out_x[t * h + d] = bf16_to_u16(__float2bfloat16_rn(v));
     }
   }
@@ -149,10 +132,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   minicomm::CommResources res;
   res.init(minicomm::ResourceConfig{rank, world_size, rank + gpu_offset, uds_base + "_res.sock",
                                     15000});
-
-  const int num_experts = 256;
-  const int top_k = 8;
-  const int hidden_dim = run_bench ? 7168 : 1024;
+  const int num_experts = 256, top_k = 8, hidden_dim = run_bench ? 7168 : 1024;
   const int max_m = (max_m_override > 0) ? max_m_override : (run_bench ? 512 : 64);
   const minicomm::CommGroup g = res.group();
   const minicomm::MoEShape shape{num_experts, top_k, hidden_dim, max_m};
@@ -161,25 +141,19 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   CUDA_OK(cudaStreamCreate(&stream));
 
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+  const int ctrl1_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int src_id = res.alloc_buffer(minicomm::moe_src_tokens_bytes(g, shape));
   const int meta_id = res.alloc_buffer(minicomm::moe_dispatch_meta_bytes(g, shape));
   const int part_id = res.alloc_buffer(minicomm::moe_recv_tokens_bytes(g, shape));
-
-  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), 2);
+  const auto ctrl_d1 = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl1_id), 1);
   const auto src_tokens = res.buffer_mem(src_id);
   const auto meta = res.buffer_mem(meta_id);
   const auto partial_out = res.buffer_mem(part_id);
 
-  void* d_plan_buf = nullptr;
-  int* d_topk = nullptr;
-  float* d_weights = nullptr;
-  int* d_num_tokens = nullptr;
-  int* d_recv_counts = nullptr;
-  void* d_recv_tokens = nullptr;
-  int* d_recv_topk = nullptr;
-  float* d_recv_weights = nullptr;
-  void* d_out = nullptr;
-
+  void *d_plan_buf = nullptr, *d_recv_tokens = nullptr, *d_out = nullptr;
+  int *d_topk = nullptr, *d_num_tokens = nullptr, *d_recv_counts = nullptr, *d_recv_topk = nullptr;
+  float *d_weights = nullptr, *d_recv_weights = nullptr;
   const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(g, shape);
   const std::size_t recv_tok_bytes = minicomm::moe_recv_tokens_bytes(g, shape);
   const std::size_t out_bytes = minicomm::moe_src_tokens_bytes(g, shape);
@@ -193,7 +167,6 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   CUDA_OK(cudaMalloc(&d_recv_topk, recv_k_elems * sizeof(int)));
   CUDA_OK(cudaMalloc(&d_recv_weights, recv_k_elems * sizeof(float)));
   CUDA_OK(cudaMalloc(&d_out, out_bytes));
-
   const auto plan = minicomm::make_moe_route_plan(g, shape, d_plan_buf, plan_bytes);
   const minicomm::MoEDispatchRecv recv{d_recv_counts, d_recv_tokens, d_recv_topk, d_recv_weights};
 
@@ -201,11 +174,8 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   if (!run_bench) {
     for (int sc = 0; sc < 3; ++sc) {
       int my_T = 0;
-      std::vector<int> h_topk;
-      std::vector<float> h_w;
-      std::vector<std::uint16_t> h_x;
+      std::vector<int> h_topk; std::vector<float> h_w; std::vector<std::uint16_t> h_x;
       gen_inputs(g, shape, rank, sc, my_T, h_topk, h_w, h_x);
-
       CUDA_OK(cudaMemcpyAsync(d_num_tokens, &my_T, sizeof(int), cudaMemcpyHostToDevice, stream));
       if (my_T > 0) {
         CUDA_OK(cudaMemcpyAsync(d_topk, h_topk.data(), h_topk.size() * sizeof(int),
@@ -326,10 +296,26 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
 
+    // Verify depth=1 even-round slot 0 reuse on Combine (slot 1 must remain 0).
+    for (int r2 = 0; r2 < 2; ++r2) {
+      minicomm::launch_moe_combine(g, ctrl_d1, shape, partial_out, plan, d_num_tokens, d_out,
+                                   stream, kTimeoutNs);
+    }
+    CUDA_OK(cudaStreamSynchronize(stream));
+    minicomm::ChannelCtrl h_c1{};
+    CUDA_OK(cudaMemcpy(&h_c1, ctrl_d1.ptrs[rank], sizeof(h_c1), cudaMemcpyDeviceToHost));
+    if (h_c1.gpu_seq.value != 2ULL) std::exit(9);
+    for (int p = 0; p < world_size; ++p) {
+      if (p != rank && (h_c1.ready[0][p].value != 2ULL || h_c1.ack[0][p].value != 2ULL ||
+                        h_c1.ready[1][p].value != 0ULL || h_c1.ack[1][p].value != 0ULL)) {
+        std::exit(10);
+      }
+    }
+
     if (rank == 0) {
       std::printf(
           "[moe_combine] PASS (W=%d M=%d, empty/hotspot/full bit-exact BF16-sim oracle, "
-          "rank0_max_fp32_err=%.5f, 6x verified dynamic-T Graph, wrap +0)\n",
+          "rank0_max_fp32_err=%.5f, 6x verified dynamic-T Graph + depth=1, wrap +0)\n",
           world_size, max_m, max_fp32_err);
       std::fflush(stdout);
     }
@@ -371,8 +357,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
                               static_cast<std::size_t>(T) * hidden_dim * 2u, stream));
       CUDA_OK(cudaMemsetAsync(partial_out.ptrs[rank], 0x3C, recv_tok_bytes, stream));
 
-      const int warmup = 10;
-      const int iters = (T <= 64) ? 100 : 30;
+      const int warmup = 10, iters = (T <= 64) ? 100 : 30;
       auto run_eager = [&]() {
         minicomm::launch_moe_route_plan(g, shape, d_topk, d_num_tokens, plan, stream);
         minicomm::launch_moe_dispatch(g, ctrl, shape, src_tokens, meta, plan, d_topk, d_weights,
@@ -386,11 +371,11 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
       const auto t0 = std::chrono::steady_clock::now();
       for (int i = 0; i < iters; ++i) run_eager();
       CUDA_OK(cudaStreamSynchronize(stream));
-      const auto t1 = std::chrono::steady_clock::now();
-      const double my_eager = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+      const double my_eager =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+          iters;
 
-      cudaGraph_t bg = nullptr;
-      cudaGraphExec_t bge = nullptr;
+      cudaGraph_t bg = nullptr; cudaGraphExec_t bge = nullptr;
       CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
       run_eager();
       CUDA_OK(cudaStreamEndCapture(stream, &bg));
@@ -401,10 +386,10 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
       const auto g0 = std::chrono::steady_clock::now();
       for (int i = 0; i < iters; ++i) CUDA_OK(cudaGraphLaunch(bge, stream));
       CUDA_OK(cudaStreamSynchronize(stream));
-      const auto g1 = std::chrono::steady_clock::now();
-      CUDA_OK(cudaGraphExecDestroy(bge));
-      CUDA_OK(cudaGraphDestroy(bg));
-      const double my_graph = std::chrono::duration<double, std::micro>(g1 - g0).count() / iters;
+      const double my_graph =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - g0).count() /
+          iters;
+      CUDA_OK(cudaGraphExecDestroy(bge)); CUDA_OK(cudaGraphDestroy(bg));
 
       double all_e[minicomm::kMaxRanks]{}, all_g[minicomm::kMaxRanks]{};
       boot.allgather(&my_eager, all_e, sizeof(double));
@@ -426,18 +411,33 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
     boot.close();
   }
 
-  cudaFree(d_out);
-  cudaFree(d_recv_weights);
-  cudaFree(d_recv_topk);
-  cudaFree(d_recv_tokens);
-  cudaFree(d_recv_counts);
-  cudaFree(d_num_tokens);
-  cudaFree(d_weights);
-  cudaFree(d_topk);
-  cudaFree(d_plan_buf);
-  cudaStreamDestroy(stream);
-  res.destroy();
+  cudaFree(d_out); cudaFree(d_recv_weights); cudaFree(d_recv_topk); cudaFree(d_recv_tokens);
+  cudaFree(d_recv_counts); cudaFree(d_num_tokens); cudaFree(d_weights); cudaFree(d_topk);
+  cudaFree(d_plan_buf); cudaStreamDestroy(stream); res.destroy();
   std::exit(0);
+}
+
+int run_combine_death_test() {
+  const pid_t pid = ::fork();
+  if (pid < 0) return 1;
+  if (pid == 0) {
+    alignas(128) std::uint8_t c0[sizeof(minicomm::ChannelCtrl)]{};
+    alignas(128) std::uint8_t c1[sizeof(minicomm::ChannelCtrl)]{};
+    alignas(16) std::uint8_t pbuf[4096]{}, plbuf[256]{};
+    const minicomm::CommGroup g{0, 2};
+    const minicomm::MoEShape sh{4, 1, 8, 2};
+    minicomm::PeerCtrl ctrl{{reinterpret_cast<minicomm::ChannelCtrl*>(c0),
+                             reinterpret_cast<minicomm::ChannelCtrl*>(c1)},
+                            sizeof(minicomm::ChannelCtrl), 2};
+    minicomm::PeerMem pm{{pbuf, pbuf + 2048}, 2048};
+    minicomm::MoERoutePlan pl{nullptr, nullptr, reinterpret_cast<int*>(plbuf)};
+    // local_out overlaps peer 1's ctrl block -> must abort!
+    minicomm::launch_moe_combine(g, ctrl, sh, pm, pl, reinterpret_cast<int*>(plbuf + 128), c1,
+                                 nullptr);
+    std::exit(0);
+  }
+  int st = 0;
+  return (::waitpid(pid, &st, 0) < 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) ? 1 : 0;
 }
 
 int run_world(int world_size, int gpu_offset, bool run_bench, int max_m_override) {
@@ -466,44 +466,28 @@ int run_world(int world_size, int gpu_offset, bool run_bench, int max_m_override
 }  // namespace
 
 int main(int argc, char** argv) {
-  int max_w = 2;
-  int gpu_offset = 0;
-  int max_m_override = 0;
-  bool run_bench = false;
+  int max_w = 2, gpu_offset = 0, max_m_override = 0;
+  bool run_bench = false, run_abort = true;
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--bench") == 0) {
-      run_bench = true;
-    } else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) {
-      gpu_offset = std::atoi(argv[++i]);
-    } else if (std::strcmp(argv[i], "--max-m") == 0 && i + 1 < argc) {
-      max_m_override = std::atoi(argv[++i]);
-    } else {
-      max_w = std::atoi(argv[i]);
-    }
+    if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
+    else if (std::strcmp(argv[i], "--no-abort-tests") == 0) run_abort = false;
+    else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) gpu_offset = std::atoi(argv[++i]);
+    else if (std::strcmp(argv[i], "--max-m") == 0 && i + 1 < argc) max_m_override = std::atoi(argv[++i]);
+    else max_w = std::atoi(argv[i]);
   }
   if (max_w < 1 || max_w > minicomm::kMaxRanks || gpu_offset < 0 ||
-      gpu_offset > minicomm::kMaxRanks - max_w) {
-    return 1;
-  }
+      gpu_offset > minicomm::kMaxRanks - max_w) return 1;
   int fails = 0;
   if (run_bench) {
     fails += run_world(max_w, gpu_offset, true, max_m_override);
   } else {
-    // Cover M=1 (single-CTA fused), M=2 (3-kernel boundary+1), and M=64 (multi-CTA >48 rows).
-    fails += run_world(1, gpu_offset, false, 1);
-    fails += run_world(1, gpu_offset, false, 64);
-    if (max_w >= 2) {
-      fails += run_world(2, gpu_offset, false, 1);
-      fails += run_world(2, gpu_offset, false, 2);
-      fails += run_world(2, gpu_offset, false, 64);
-    }
-    if (max_w >= 4) {
-      fails += run_world(4, gpu_offset, false, 1);
-      fails += run_world(4, gpu_offset, false, 64);
-    }
-    if (max_w >= 8) {
-      fails += run_world(8, gpu_offset, false, 1);
-      fails += run_world(8, gpu_offset, false, 64);
+    if (run_abort) fails += run_combine_death_test();
+    const int ws_list[] = {1, 2, 4, 8};
+    for (int w : ws_list) {
+      if (w > max_w) break;
+      fails += run_world(w, gpu_offset, false, 1);
+      if (w == 2) fails += run_world(w, gpu_offset, false, 2);
+      fails += run_world(w, gpu_offset, false, 64);
     }
   }
   return fails == 0 ? 0 : 1;

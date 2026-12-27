@@ -138,9 +138,11 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
   CUDA_OK(cudaStreamCreate(&stream));
 
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+  const int ctrl1_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int src_id = res.alloc_buffer(minicomm::moe_src_tokens_bytes(g, shape));
   const int meta_id = res.alloc_buffer(minicomm::moe_dispatch_meta_bytes(g, shape));
-  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), 2);
+  const auto ctrl_d1 = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl1_id), 1);
   const auto src_tokens = res.buffer_mem(src_id);
   const auto meta = res.buffer_mem(meta_id);
 
@@ -332,6 +334,24 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
     if (h_round_cksum[i] != exp_sum) std::exit(8);
   }
 
+  // Verify depth=1 even-round slot 0 reuse: run 2 rounds on `ctrl_d1`, assert slot 1 untouched.
+  for (int r2 = 0; r2 < 2; ++r2) {
+    minicomm::launch_moe_route_plan(g, shape, d_topk, d_num_tokens, plan, stream);
+    minicomm::launch_moe_dispatch(g, ctrl_d1, shape, src_tokens, meta, plan, d_topk, d_weights,
+                                  d_num_tokens, recv, stream, kTimeoutNs);
+  }
+  CUDA_OK(cudaStreamSynchronize(stream));
+  minicomm::ChannelCtrl h_c1{};
+  CUDA_OK(cudaMemcpy(&h_c1, ctrl_d1.ptrs[rank], sizeof(h_c1), cudaMemcpyDeviceToHost));
+  if (h_c1.gpu_seq.value != 2ULL) std::exit(9);
+  for (int p = 0; p < world_size; ++p) {
+    if (p == rank) continue;
+    if (h_c1.ready[0][p].value != 2ULL || h_c1.ack[0][p].value != 2ULL ||
+        h_c1.ready[1][p].value != 0ULL || h_c1.ack[1][p].value != 0ULL) {
+      std::exit(10);
+    }
+  }
+
   cudaFree(d_round_cksum);
   cudaFree(d_round_counts);
 
@@ -380,12 +400,79 @@ int run_world(int world_size) {
   return fails;
 }
 
+int run_invalid_arg_death_tests() {
+  const auto expect_abort = [](const char* label, auto fn) -> int {
+    const pid_t pid = ::fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+      fn();
+      std::exit(0);
+    }
+    int st = 0;
+    if (::waitpid(pid, &st, 0) < 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {
+      std::fprintf(stderr, "[moe_dispatch] death test %s FAILED (status=0x%x)\n", label, st);
+      return 1;
+    }
+    return 0;
+  };
+  alignas(128) std::uint8_t dummy_c0[sizeof(minicomm::ChannelCtrl)]{};
+  alignas(128) std::uint8_t dummy_c1[sizeof(minicomm::ChannelCtrl)]{};
+  alignas(16) std::uint8_t dummy_s[4096]{}, dummy_m[4096]{}, dummy_o[8192]{};
+  const minicomm::CommGroup g{0, 2};
+  const minicomm::MoEShape sh{4, 1, 8, 2};
+  minicomm::PeerCtrl bad_ctrl{};
+  bad_ctrl.ptrs[0] = reinterpret_cast<minicomm::ChannelCtrl*>(dummy_c0 + 4);  // misaligned 4B
+  bad_ctrl.ptrs[1] = reinterpret_cast<minicomm::ChannelCtrl*>(dummy_c1);
+  bad_ctrl.bytes = sizeof(minicomm::ChannelCtrl);
+  bad_ctrl.depth = 2;
+  minicomm::PeerCtrl good_ctrl{};
+  good_ctrl.ptrs[0] = reinterpret_cast<minicomm::ChannelCtrl*>(dummy_c0);
+  good_ctrl.ptrs[1] = reinterpret_cast<minicomm::ChannelCtrl*>(dummy_c1);
+  good_ctrl.bytes = sizeof(minicomm::ChannelCtrl);
+  good_ctrl.depth = 2;
+  minicomm::PeerMem sm{{dummy_s, dummy_s + 2048}, 2048};
+  minicomm::PeerMem mm{{dummy_m, dummy_m + 2048}, 2048};
+  minicomm::MoERoutePlan pl{reinterpret_cast<int*>(dummy_o), reinterpret_cast<int*>(dummy_o + 64),
+                            reinterpret_cast<int*>(dummy_o + 128)};
+  minicomm::MoEDispatchRecv rc{reinterpret_cast<int*>(dummy_o + 256), dummy_o + 512,
+                               reinterpret_cast<int*>(dummy_o + 1024),
+                               reinterpret_cast<float*>(dummy_o + 1536)};
+  int fails = 0;
+  fails += expect_abort("misaligned_PeerCtrl", [&]() {
+    minicomm::launch_moe_dispatch(g, bad_ctrl, sh, sm, mm, pl, reinterpret_cast<int*>(dummy_o),
+                                  reinterpret_cast<float*>(dummy_o),
+                                  reinterpret_cast<int*>(dummy_o), rc, nullptr);
+  });
+  fails += expect_abort("recv_overlaps_peer_ctrl", [&]() {
+    minicomm::MoEDispatchRecv bad_rc = rc;
+    bad_rc.recv_counts = reinterpret_cast<int*>(dummy_c1);  // overlaps peer 1 ctrl!
+    minicomm::launch_moe_dispatch(g, good_ctrl, sh, sm, mm, pl, reinterpret_cast<int*>(dummy_o),
+                                  reinterpret_cast<float*>(dummy_o),
+                                  reinterpret_cast<int*>(dummy_o), bad_rc, nullptr);
+  });
+  fails += expect_abort("misaligned_topk", [&]() {
+    minicomm::launch_moe_dispatch(g, good_ctrl, sh, sm, mm, pl,
+                                  reinterpret_cast<const int*>(dummy_o + 1),
+                                  reinterpret_cast<float*>(dummy_o),
+                                  reinterpret_cast<int*>(dummy_o), rc, nullptr);
+  });
+  return fails;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   int max_w = 2;
-  if (argc > 1) max_w = std::atoi(argv[1]);
+  bool run_abort = true;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--no-abort-tests") == 0) {
+      run_abort = false;
+    } else {
+      max_w = std::atoi(argv[i]);
+    }
+  }
   int fails = 0;
+  if (run_abort) fails += run_invalid_arg_death_tests();
   fails += run_world(1);
   if (max_w >= 2) fails += run_world(2);
   if (max_w >= 4) fails += run_world(4);

@@ -369,6 +369,9 @@ inline void launch_moe_dispatch(const CommGroup& g, const PeerCtrl& ctrl, const 
       recv.recv_topk_idx == nullptr || recv.recv_topk_weights == nullptr ||
       (reinterpret_cast<std::uintptr_t>(plan.send_counts) & 3u) != 0u ||
       (reinterpret_cast<std::uintptr_t>(plan.send_token_idx) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(topk_idx) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(topk_weights) & 3u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(d_num_tokens) & 3u) != 0u ||
       (reinterpret_cast<std::uintptr_t>(recv.recv_counts) & 3u) != 0u ||
       (reinterpret_cast<std::uintptr_t>(recv.recv_tokens) & 15u) != 0u ||
       (reinterpret_cast<std::uintptr_t>(recv.recv_topk_idx) & 3u) != 0u ||
@@ -377,7 +380,6 @@ inline void launch_moe_dispatch(const CommGroup& g, const PeerCtrl& ctrl, const 
     std::fflush(stderr);
     std::abort();
   }
-  const int me = g.rank;
   const int ws = g.world_size;
   const std::size_t recv_k_bytes = static_cast<std::size_t>(ws) *
                                    static_cast<std::size_t>(s.max_tokens) *
@@ -394,12 +396,6 @@ inline void launch_moe_dispatch(const CommGroup& g, const PeerCtrl& ctrl, const 
       recv_k_bytes,
       recv_k_bytes,
   };
-  const std::uintptr_t ipc_lo[3] = {
-      reinterpret_cast<std::uintptr_t>(src_tokens.ptrs[me]),
-      reinterpret_cast<std::uintptr_t>(ctrl.ptrs[me]),
-      reinterpret_cast<std::uintptr_t>(meta.ptrs[me]),
-  };
-  const std::size_t ipc_sz[3] = {src_tokens.bytes, ctrl.bytes, meta.bytes};
   for (int a = 0; a < 4; ++a) {
     for (int b = a + 1; b < 4; ++b) {
       if (out_lo[a] < out_lo[b] + out_sz[b] && out_lo[b] < out_lo[a] + out_sz[a]) {
@@ -408,11 +404,19 @@ inline void launch_moe_dispatch(const CommGroup& g, const PeerCtrl& ctrl, const 
         std::abort();
       }
     }
-    for (int c = 0; c < 3; ++c) {
-      if (out_lo[a] < ipc_lo[c] + ipc_sz[c] && ipc_lo[c] < out_lo[a] + out_sz[a]) {
-        std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv overlaps IPC buf\n");
-        std::fflush(stderr);
-        std::abort();
+    for (int r = 0; r < ws; ++r) {
+      const std::uintptr_t ipc_lo[3] = {
+          reinterpret_cast<std::uintptr_t>(src_tokens.ptrs[r]),
+          reinterpret_cast<std::uintptr_t>(ctrl.ptrs[r]),
+          reinterpret_cast<std::uintptr_t>(meta.ptrs[r]),
+      };
+      const std::size_t ipc_sz[3] = {src_tokens.bytes, ctrl.bytes, meta.bytes};
+      for (int c = 0; c < 3; ++c) {
+        if (out_lo[a] < ipc_lo[c] + ipc_sz[c] && ipc_lo[c] < out_lo[a] + out_sz[a]) {
+          std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_dispatch: recv overlaps IPC\n");
+          std::fflush(stderr);
+          std::abort();
+        }
       }
     }
   }

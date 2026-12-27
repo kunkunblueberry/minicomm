@@ -162,24 +162,35 @@ inline void launch_moe_combine(const CommGroup& g, const PeerCtrl& ctrl, const M
     std::fflush(stderr);
     std::abort();
   }
-  const int me = g.rank;
   const std::size_t out_bytes = moe_src_tokens_bytes(g, s);
   const std::size_t slot_bytes = static_cast<std::size_t>(s.max_tokens) *
                                  static_cast<std::size_t>(g.world_size) * sizeof(int);
   const std::uintptr_t o_lo = reinterpret_cast<std::uintptr_t>(local_out);
   const std::uintptr_t o_hi = o_lo + out_bytes;
-  const std::uintptr_t forbidden_lo[4] = {
-      reinterpret_cast<std::uintptr_t>(ctrl.ptrs[me]),
-      reinterpret_cast<std::uintptr_t>(partial_out.ptrs[me]),
+  const std::uintptr_t local_forbid_lo[2] = {
       reinterpret_cast<std::uintptr_t>(plan.token_dst_slot),
       reinterpret_cast<std::uintptr_t>(d_num_tokens),
   };
-  const std::size_t forbidden_sz[4] = {ctrl.bytes, partial_out.bytes, slot_bytes, sizeof(int)};
-  for (int i = 0; i < 4; ++i) {
-    if (o_lo < forbidden_lo[i] + forbidden_sz[i] && forbidden_lo[i] < o_hi) {
+  const std::size_t local_forbid_sz[2] = {slot_bytes, sizeof(int)};
+  for (int i = 0; i < 2; ++i) {
+    if (o_lo < local_forbid_lo[i] + local_forbid_sz[i] && local_forbid_lo[i] < o_hi) {
       std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_combine: local_out overlap\n");
       std::fflush(stderr);
       std::abort();
+    }
+  }
+  for (int r = 0; r < g.world_size; ++r) {
+    const std::uintptr_t ipc_lo[2] = {
+        reinterpret_cast<std::uintptr_t>(ctrl.ptrs[r]),
+        reinterpret_cast<std::uintptr_t>(partial_out.ptrs[r]),
+    };
+    const std::size_t ipc_sz[2] = {ctrl.bytes, partial_out.bytes};
+    for (int i = 0; i < 2; ++i) {
+      if (o_lo < ipc_lo[i] + ipc_sz[i] && ipc_lo[i] < o_hi) {
+        std::fprintf(stderr, "[minicomm][moe] FATAL launch_moe_combine: local_out overlaps IPC\n");
+        std::fflush(stderr);
+        std::abort();
+      }
     }
   }
 
