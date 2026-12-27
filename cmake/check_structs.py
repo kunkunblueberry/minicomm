@@ -99,6 +99,7 @@ def find_matching(text: str, open_pos: int, open_ch: str, close_ch: str) -> int:
 
 def extract_member_stmts(body: str):
     """Extract top-level member declaration statements from a struct/class body."""
+    body = re.sub(r"\balignas\s*\([^)]*\)|\[\[[^\]]*\]\]", " ", body)
     stmts = []
     stmt_start = 0
     depth = 0
@@ -118,6 +119,28 @@ def extract_member_stmts(body: str):
             if stmt:
                 stmts.append(stmt)
     return stmts
+
+
+def is_in_private_section(class_body: str, rel_pos: int) -> bool:
+    """Return True if `rel_pos` inside a `class` body is under `private:` (default for class)."""
+    access = "private"
+    depth = 0
+    i = 0
+    limit = min(rel_pos, len(class_body))
+    while i < limit:
+        ch = class_body[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0:
+            m = re.match(r"(public|protected|private)\s*:", class_body[i:limit])
+            if m:
+                access = m.group(1)
+                i += m.end()
+                continue
+        i += 1
+    return access == "private"
 
 
 def check_header(path: Path, rel_name: str):
@@ -157,8 +180,13 @@ def check_header(path: Path, rel_name: str):
         body = clean[brace_open + 1 : brace_close]
         line_no = clean.count("\n", 0, m.start()) + 1
 
-        in_comm_resources = any(lo < m.start() < hi for lo, hi in comm_resources_spans)
-        is_private_buffer_slot = name == "BufferSlot" and rel_name == "resources.hpp" and in_comm_resources
+        in_private_comm_resources = any(
+            lo < m.start() < hi and is_in_private_section(clean[lo + 1 : hi], m.start() - (lo + 1))
+            for lo, hi in comm_resources_spans
+        )
+        is_private_buffer_slot = (
+            name == "BufferSlot" and rel_name == "resources.hpp" and in_private_comm_resources
+        )
 
         if name not in ALLOWED_STRUCTS or (name == "BufferSlot" and not is_private_buffer_slot):
             errors.append(
@@ -176,10 +204,13 @@ def check_header(path: Path, rel_name: str):
 
         for raw_stmt in extract_member_stmts(body):
             stmt = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", raw_stmt).strip()
-            stmt = re.sub(r"\balignas\s*\([^)]*\)|\[\[[^\]]*\]\]", " ", stmt).strip()
             if not stmt:
                 continue
-            if stmt.startswith(("using ", "typedef ", "friend ", "enum ", "struct ", "class ", "static_assert")):
+            if stmt.startswith(("using ", "typedef ", "friend ", "static_assert")):
+                continue
+            if stmt.startswith(("struct ", "class ", "enum ")) and (
+                "{" in stmt or re.match(r"^(?:struct|class|enum)\s+[A-Za-z_][A-Za-z0-9_]*\s*$", stmt)
+            ):
                 continue
             # Skip methods/constructors: `(` appearing before any initializer `=` or `{`.
             decl_head = re.split(r"[={]", stmt, 1)[0]

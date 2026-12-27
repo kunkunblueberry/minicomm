@@ -95,12 +95,12 @@ STRUCT_NEG_CASES = [
     ),
     (
         "resources.hpp",
-        "namespace aux { struct BufferSlot : PeerMem { PeerCtrl c; }; }\n",
+        "namespace minicomm { class CommResources { public: struct BufferSlot { PeerBufferView v; }; }; }\n",
         "unauthorized-struct",
     ),
     (
         "neg_dup_rank_brace.cuh",
-        "namespace minicomm { struct MoEShape { int rank{}; int max_tokens; }; }\n",
+        "namespace minicomm { struct MoEShape { alignas(4) int rank{}; int max_tokens; }; }\n",
         "duplicate-topology-field",
     ),
     (
@@ -115,7 +115,12 @@ STRUCT_NEG_CASES = [
     ),
     (
         "neg_nested_bag.cuh",
-        "namespace minicomm { struct MoERoutePlan { void f() {} alignas(16) PeerMem data; }; }\n",
+        "namespace minicomm { struct MoERoutePlan { void f() {} alignas(16) PeerMem data{}; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_nested_elaborated.cuh",
+        "namespace minicomm { struct MoERoutePlan { struct PeerMem data; }; }\n",
         "nested-pod-bag",
     ),
     (
