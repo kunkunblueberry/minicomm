@@ -28,14 +28,14 @@ __global__ void set_int_kernel(int* dst, int val) {
 
 // Independent CPU oracle: verifies exact unique (token -> dst) counts, bijection between
 // `send_token_idx[dst*M + slot]` and `token_dst_slot[t*W + dst]`, and zero duplicates per dst.
-void verify_plan_cpu(const minicomm::MoEConfig& cfg, int num_tokens,
+void verify_plan_cpu(const minicomm::CommGroup& g, const minicomm::MoEShape& s, int num_tokens,
                      const std::vector<int>& h_topk, const std::vector<int>& h_counts,
                      const std::vector<int>& h_send_idx, const std::vector<int>& h_tok_slot,
                      const char* label) {
-  const int ws = cfg.world_size;
-  const int k_top = cfg.top_k;
-  const int e_per_rank = cfg.num_experts / ws;
-  const int max_m = cfg.max_tokens_per_rank;
+  const int ws = g.world_size;
+  const int k_top = s.top_k;
+  const int e_per_rank = s.num_experts / ws;
+  const int max_m = s.max_tokens;
 
   std::vector<int> exp_counts(ws, 0);
   std::vector<std::uint8_t> exp_present(static_cast<std::size_t>(num_tokens) * ws, 0);
@@ -81,20 +81,20 @@ void verify_plan_cpu(const minicomm::MoEConfig& cfg, int num_tokens,
   }
 }
 
-void run_case(const minicomm::MoEConfig& cfg, int num_tokens, const std::vector<int>& h_topk,
-              int* d_topk, int* d_num_tokens, const minicomm::MoERoutePlan& plan,
-              cudaStream_t stream, const char* label) {
+void run_case(const minicomm::CommGroup& g, const minicomm::MoEShape& s, int num_tokens,
+              const std::vector<int>& h_topk, int* d_topk, int* d_num_tokens,
+              const minicomm::MoERoutePlan& plan, cudaStream_t stream, const char* label) {
   CUDA_OK(cudaMemcpyAsync(d_num_tokens, &num_tokens, sizeof(int), cudaMemcpyHostToDevice, stream));
   if (num_tokens > 0) {
     CUDA_OK(cudaMemcpyAsync(d_topk, h_topk.data(), h_topk.size() * sizeof(int),
                             cudaMemcpyHostToDevice, stream));
   }
-  minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
+  minicomm::launch_moe_route_plan(g, s, d_topk, d_num_tokens, plan, stream);
   CUDA_OK(cudaGetLastError());
   CUDA_OK(cudaStreamSynchronize(stream));
 
-  const int ws = cfg.world_size;
-  const int max_m = cfg.max_tokens_per_rank;
+  const int ws = g.world_size;
+  const int max_m = s.max_tokens;
   std::vector<int> h_counts(ws);
   std::vector<int> h_send_idx(ws * max_m);
   std::vector<int> h_tok_slot(max_m * ws);
@@ -103,14 +103,15 @@ void run_case(const minicomm::MoEConfig& cfg, int num_tokens, const std::vector<
                      cudaMemcpyDeviceToHost));
   CUDA_OK(cudaMemcpy(h_tok_slot.data(), plan.token_dst_slot, max_m * ws * sizeof(int),
                      cudaMemcpyDeviceToHost));
-  verify_plan_cpu(cfg, num_tokens, h_topk, h_counts, h_send_idx, h_tok_slot, label);
+  verify_plan_cpu(g, s, num_tokens, h_topk, h_counts, h_send_idx, h_tok_slot, label);
 }
 
 int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& bad_topk) {
   const pid_t pid = ::fork();
   if (pid < 0) return 1;
   if (pid == 0) {
-    minicomm::MoEConfig cfg{8, 0, 256, 8, 7168, 64};
+    const minicomm::CommGroup g{0, 8};
+    const minicomm::MoEShape s{256, 8, 7168, 64};
     cudaStream_t stream = nullptr;
     int* d_topk = nullptr;
     int* d_num = nullptr;
@@ -119,7 +120,7 @@ int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& 
     // traps strictly on the T > M check rather than expert OOB or illegal memory access.
     constexpr int kBackingTokens = 68;
     const std::size_t plan_bytes =
-        minicomm::moe_route_plan_bytes(minicomm::MoEConfig{8, 0, 256, 8, 7168, kBackingTokens});
+        minicomm::moe_route_plan_bytes(g, minicomm::MoEShape{256, 8, 7168, kBackingTokens});
     if (cudaStreamCreate(&stream) != cudaSuccess ||
         cudaMalloc(&d_topk, kBackingTokens * 8 * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_num, sizeof(int)) != cudaSuccess ||
@@ -130,7 +131,7 @@ int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& 
     for (int t = 0; t < kBackingTokens; ++t) {
       for (int k = 0; k < 8; ++k) init_topk[t * 8 + k] = k;
     }
-    const auto plan = minicomm::make_moe_route_plan(cfg, d_plan, plan_bytes);
+    const auto plan = minicomm::make_moe_route_plan(g, s, d_plan, plan_bytes);
     if (cudaMemcpy(d_num, &bad_num_tokens, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_topk, init_topk.data(), init_topk.size() * sizeof(int),
                    cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -139,7 +140,7 @@ int run_trap_test(const char* name, int bad_num_tokens, const std::vector<int>& 
                     cudaMemcpyHostToDevice) != cudaSuccess)) {
       std::exit(2);
     }
-    minicomm::launch_moe_route_plan(cfg, d_topk, d_num, plan, stream);
+    minicomm::launch_moe_route_plan(g, s, d_topk, d_num, plan, stream);
     const cudaError_t err = cudaStreamSynchronize(stream);
     if (err != cudaErrorLaunchFailure) {
       std::fprintf(stderr, "[moe_meta] trap %s got err=%d (%s), expected cudaErrorLaunchFailure\n",
@@ -162,16 +163,17 @@ int run_bad_config_death_test() {
   const pid_t pid = ::fork();
   if (pid < 0) return 1;
   if (pid == 0) {
-    minicomm::MoEConfig bad{3, 0, 256, 8, 7168, 64};  // 256 % 3 != 0
-    minicomm::validate_moe_config(bad);
+    const minicomm::CommGroup g{0, 3};
+    const minicomm::MoEShape bad{256, 8, 7168, 64};  // 256 % 3 != 0
+    minicomm::validate_moe_shape(g, bad);
     std::exit(0);
   }
   int st = 0;
   if (::waitpid(pid, &st, 0) < 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {
-    std::fprintf(stderr, "[moe_meta] bad config death test FAILED (status=0x%x)\n", st);
+    std::fprintf(stderr, "[moe_meta] bad shape death test FAILED (status=0x%x)\n", st);
     return 1;
   }
-  std::printf("[moe_meta] PASS (invalid MoEConfig SIGABRT)\n");
+  std::printf("[moe_meta] PASS (invalid MoEShape SIGABRT)\n");
   std::fflush(stdout);
   return 0;
 }
@@ -193,24 +195,24 @@ int main(int argc, char** argv) {
   }
 
   // Main functional + dynamic-T frozen CUDA Graph test (W=8, E=256, K=8, H=7168, M=512).
-  minicomm::MoEConfig cfg{8, 0, 256, 8, 7168, 512};
+  const minicomm::CommGroup g{0, 8};
+  const minicomm::MoEShape s{256, 8, 7168, 512};
   cudaStream_t stream = nullptr;
   int* d_topk = nullptr;
   int* d_num = nullptr;
   void* d_plan = nullptr;
-  const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(cfg);
+  const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(g, s);
   CUDA_OK(cudaStreamCreate(&stream));
-  CUDA_OK(cudaMalloc(&d_topk, static_cast<std::size_t>(cfg.max_tokens_per_rank) * cfg.top_k *
-                                  sizeof(int)));
+  CUDA_OK(cudaMalloc(&d_topk, static_cast<std::size_t>(s.max_tokens) * s.top_k * sizeof(int)));
   CUDA_OK(cudaMalloc(&d_num, sizeof(int)));
   CUDA_OK(cudaMalloc(&d_plan, plan_bytes));
-  const auto plan = minicomm::make_moe_route_plan(cfg, d_plan, plan_bytes);
+  const auto plan = minicomm::make_moe_route_plan(g, s, d_plan, plan_bytes);
 
   // 1) T=0 (empty rank)
-  run_case(cfg, 0, {}, d_topk, d_num, plan, stream, "T=0");
+  run_case(g, s, 0, {}, d_topk, d_num, plan, stream, "T=0");
 
   // 2) T=1, all 8 experts on rank 3 (8-to-1 dedup: send_counts[3] == 1, others == 0)
-  run_case(cfg, 1, {96, 97, 98, 99, 100, 101, 102, 127}, d_topk, d_num, plan, stream,
+  run_case(g, s, 1, {96, 97, 98, 99, 100, 101, 102, 127}, d_topk, d_num, plan, stream,
            "T=1_same_rank_dedup");
 
   // 3) T=512 hot-spot + mixed multi-expert per rank (deterministic hash)
@@ -223,13 +225,13 @@ int main(int argc, char** argv) {
       for (int k = 0; k < 8; ++k) h_512[t * 8 + k] = (t * 7 + k * 29) % 256;
     }
   }
-  run_case(cfg, 512, h_512, d_topk, d_num, plan, stream, "T=512_mixed");
+  run_case(g, s, 512, h_512, d_topk, d_num, plan, stream, "T=512_mixed");
 
   // 4) Frozen CUDA Graph replay with dynamic T (0 -> 512 -> 0) via fixed-address `d_num`!
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t graph_exec = nullptr;
   CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-  minicomm::launch_moe_route_plan(cfg, d_topk, d_num, plan, stream);
+  minicomm::launch_moe_route_plan(g, s, d_topk, d_num, plan, stream);
   CUDA_OK(cudaStreamEndCapture(stream, &graph));
   CUDA_OK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
@@ -256,7 +258,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(hidx.data(), plan.send_token_idx, 8 * 512 * sizeof(int), cudaMemcpyDeviceToHost));
     CUDA_OK(
         cudaMemcpy(hslot.data(), plan.token_dst_slot, 512 * 8 * sizeof(int), cudaMemcpyDeviceToHost));
-    verify_plan_cpu(cfg, 512, h_512, hc, hidx, hslot, "Graph_T=512");
+    verify_plan_cpu(g, s, 512, h_512, hc, hidx, hslot, "Graph_T=512");
   }
   // Also verify T=0 Graph output explicitly (after unfreezing for D2H readback).
   set_int_kernel<<<1, 1, 0, stream>>>(d_num, 0);

@@ -37,15 +37,15 @@ __host__ __device__ __forceinline__ float expert_transform(float x, int eid, int
 }
 
 // Local expert compute + K-order FP32 weighted reduction into BF16 `partial_out[(src*M + i)*H]`.
-__global__ void local_expert_reduce_kernel(minicomm::MoEConfig cfg,
+__global__ void local_expert_reduce_kernel(minicomm::CommGroup g, minicomm::MoEShape s,
                                            minicomm::MoEDispatchRecv recv,
                                            __nv_bfloat16* __restrict__ partial_out) {
-  const int me = cfg.rank;
-  const int ws = cfg.world_size;
-  const int max_m = cfg.max_tokens_per_rank;
-  const int k_top = cfg.top_k;
-  const int h = cfg.hidden_dim;
-  const int e_per = cfg.num_experts / ws;
+  const int me = g.rank;
+  const int ws = g.world_size;
+  const int max_m = s.max_tokens;
+  const int k_top = s.top_k;
+  const int h = s.hidden_dim;
+  const int e_per = s.num_experts / ws;
   const int e_lo = me * e_per;
   const int e_hi = e_lo + e_per;
 
@@ -99,17 +99,17 @@ __nv_bfloat16 u16_to_bf16(std::uint16_t u) {
   return b;
 }
 
-void gen_inputs(const minicomm::MoEConfig& cfg, int r, int sc, int& out_T,
-                std::vector<int>& out_topk, std::vector<float>& out_w,
+void gen_inputs(const minicomm::CommGroup& g, const minicomm::MoEShape& s, int r, int sc,
+                int& out_T, std::vector<int>& out_topk, std::vector<float>& out_w,
                 std::vector<std::uint16_t>& out_x) {
-  const int ws = cfg.world_size;
-  const int e_total = cfg.num_experts;
+  const int ws = g.world_size;
+  const int e_total = s.num_experts;
   const int e_per = e_total / ws;
-  const int k_top = cfg.top_k;
-  const int h = cfg.hidden_dim;
+  const int k_top = s.top_k;
+  const int h = s.hidden_dim;
 
-  out_T = (sc == 0) ? ((r == 0) ? 0 : std::min(1 + (r % 4), cfg.max_tokens_per_rank))
-                    : (sc == 1 ? std::min(16, cfg.max_tokens_per_rank) : cfg.max_tokens_per_rank);
+  out_T = (sc == 0) ? ((r == 0) ? 0 : std::min(1 + (r % 4), s.max_tokens))
+                    : (sc == 1 ? std::min(16, s.max_tokens) : s.max_tokens);
   out_topk.assign(static_cast<std::size_t>(out_T) * k_top, 0);
   out_w.assign(static_cast<std::size_t>(out_T) * k_top, 0.0f);
   out_x.assign(static_cast<std::size_t>(out_T) * h, 0);
@@ -154,20 +154,21 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   const int top_k = 8;
   const int hidden_dim = run_bench ? 7168 : 1024;
   const int max_m = (max_m_override > 0) ? max_m_override : (run_bench ? 512 : 64);
-  minicomm::MoEConfig cfg{world_size, rank, num_experts, top_k, hidden_dim, max_m};
+  const minicomm::CommGroup g = res.group();
+  const minicomm::MoEShape shape{num_experts, top_k, hidden_dim, max_m};
 
   cudaStream_t stream = nullptr;
   CUDA_OK(cudaStreamCreate(&stream));
 
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const int src_id = res.alloc_buffer(minicomm::moe_src_tokens_bytes(cfg));
-  const int meta_id = res.alloc_buffer(minicomm::moe_dispatch_meta_bytes(cfg));
-  const int part_id = res.alloc_buffer(minicomm::moe_recv_tokens_bytes(cfg));
+  const int src_id = res.alloc_buffer(minicomm::moe_src_tokens_bytes(g, shape));
+  const int meta_id = res.alloc_buffer(minicomm::moe_dispatch_meta_bytes(g, shape));
+  const int part_id = res.alloc_buffer(minicomm::moe_recv_tokens_bytes(g, shape));
 
-  const auto disp_ch = minicomm::make_moe_dispatch_channel(
-      cfg, res.buffer_view(ctrl_id), res.buffer_view(src_id), res.buffer_view(meta_id));
-  const auto comb_ch = minicomm::make_moe_combine_channel(
-      cfg, res.buffer_view(ctrl_id), res.buffer_view(part_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto src_tokens = res.buffer_mem(src_id);
+  const auto meta = res.buffer_mem(meta_id);
+  const auto partial_out = res.buffer_mem(part_id);
 
   void* d_plan_buf = nullptr;
   int* d_topk = nullptr;
@@ -179,9 +180,9 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   float* d_recv_weights = nullptr;
   void* d_out = nullptr;
 
-  const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(cfg);
-  const std::size_t recv_tok_bytes = minicomm::moe_recv_tokens_bytes(cfg);
-  const std::size_t out_bytes = minicomm::moe_src_tokens_bytes(cfg);
+  const std::size_t plan_bytes = minicomm::moe_route_plan_bytes(g, shape);
+  const std::size_t recv_tok_bytes = minicomm::moe_recv_tokens_bytes(g, shape);
+  const std::size_t out_bytes = minicomm::moe_src_tokens_bytes(g, shape);
   const std::size_t recv_k_elems = static_cast<std::size_t>(world_size) * max_m * top_k;
   CUDA_OK(cudaMalloc(&d_plan_buf, plan_bytes));
   CUDA_OK(cudaMalloc(&d_topk, static_cast<std::size_t>(max_m) * top_k * sizeof(int)));
@@ -193,7 +194,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   CUDA_OK(cudaMalloc(&d_recv_weights, recv_k_elems * sizeof(float)));
   CUDA_OK(cudaMalloc(&d_out, out_bytes));
 
-  const auto plan = minicomm::make_moe_route_plan(cfg, d_plan_buf, plan_bytes);
+  const auto plan = minicomm::make_moe_route_plan(g, shape, d_plan_buf, plan_bytes);
   const minicomm::MoEDispatchRecv recv{d_recv_counts, d_recv_tokens, d_recv_topk, d_recv_weights};
 
   double max_fp32_err = 0.0;
@@ -203,7 +204,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
       std::vector<int> h_topk;
       std::vector<float> h_w;
       std::vector<std::uint16_t> h_x;
-      gen_inputs(cfg, rank, sc, my_T, h_topk, h_w, h_x);
+      gen_inputs(g, shape, rank, sc, my_T, h_topk, h_w, h_x);
 
       CUDA_OK(cudaMemcpyAsync(d_num_tokens, &my_T, sizeof(int), cudaMemcpyHostToDevice, stream));
       if (my_T > 0) {
@@ -211,18 +212,19 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
                                 cudaMemcpyHostToDevice, stream));
         CUDA_OK(cudaMemcpyAsync(d_weights, h_w.data(), h_w.size() * sizeof(float),
                                 cudaMemcpyHostToDevice, stream));
-        CUDA_OK(cudaMemcpyAsync(disp_ch.src_tokens.ptrs[rank], h_x.data(),
+        CUDA_OK(cudaMemcpyAsync(src_tokens.ptrs[rank], h_x.data(),
                                 h_x.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice,
                                 stream));
       }
       CUDA_OK(cudaMemsetAsync(d_out, 0xA5, out_bytes, stream));
 
-      minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
-      minicomm::launch_moe_dispatch(disp_ch, plan, d_topk, d_weights, d_num_tokens, recv, stream,
-                                    kTimeoutNs);
+      minicomm::launch_moe_route_plan(g, shape, d_topk, d_num_tokens, plan, stream);
+      minicomm::launch_moe_dispatch(g, ctrl, shape, src_tokens, meta, plan, d_topk, d_weights,
+                                    d_num_tokens, recv, stream, kTimeoutNs);
       local_expert_reduce_kernel<<<64, 256, 0, stream>>>(
-          cfg, recv, static_cast<__nv_bfloat16*>(comb_ch.partial_out.ptrs[rank]));
-      minicomm::launch_moe_combine(comb_ch, plan, d_num_tokens, d_out, stream, kTimeoutNs);
+          g, shape, recv, static_cast<__nv_bfloat16*>(partial_out.ptrs[rank]));
+      minicomm::launch_moe_combine(g, ctrl, shape, partial_out, plan, d_num_tokens, d_out, stream,
+                                   kTimeoutNs);
       CUDA_OK(cudaGetLastError());
       CUDA_OK(cudaStreamSynchronize(stream));
 
@@ -284,12 +286,13 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
-    minicomm::launch_moe_dispatch(disp_ch, plan, d_topk, d_weights, d_num_tokens, recv, stream,
-                                  kTimeoutNs);
+    minicomm::launch_moe_route_plan(g, shape, d_topk, d_num_tokens, plan, stream);
+    minicomm::launch_moe_dispatch(g, ctrl, shape, src_tokens, meta, plan, d_topk, d_weights,
+                                  d_num_tokens, recv, stream, kTimeoutNs);
     local_expert_reduce_kernel<<<64, 256, 0, stream>>>(
-        cfg, recv, static_cast<__nv_bfloat16*>(comb_ch.partial_out.ptrs[rank]));
-    minicomm::launch_moe_combine(comb_ch, plan, d_num_tokens, d_out, stream, kTimeoutNs);
+        g, shape, recv, static_cast<__nv_bfloat16*>(partial_out.ptrs[rank]));
+    minicomm::launch_moe_combine(g, ctrl, shape, partial_out, plan, d_num_tokens, d_out, stream,
+                                 kTimeoutNs);
     CUDA_OK(cudaStreamEndCapture(stream, &graph));
     CUDA_OK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
@@ -364,17 +367,18 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
                               cudaMemcpyHostToDevice, stream));
       CUDA_OK(cudaMemcpyAsync(d_weights, h_w.data(), h_w.size() * sizeof(float),
                               cudaMemcpyHostToDevice, stream));
-      CUDA_OK(cudaMemsetAsync(disp_ch.src_tokens.ptrs[rank], 0x3C,
+      CUDA_OK(cudaMemsetAsync(src_tokens.ptrs[rank], 0x3C,
                               static_cast<std::size_t>(T) * hidden_dim * 2u, stream));
-      CUDA_OK(cudaMemsetAsync(comb_ch.partial_out.ptrs[rank], 0x3C, recv_tok_bytes, stream));
+      CUDA_OK(cudaMemsetAsync(partial_out.ptrs[rank], 0x3C, recv_tok_bytes, stream));
 
       const int warmup = 10;
       const int iters = (T <= 64) ? 100 : 30;
       auto run_eager = [&]() {
-        minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
-        minicomm::launch_moe_dispatch(disp_ch, plan, d_topk, d_weights, d_num_tokens, recv, stream,
-                                      kTimeoutNs);
-        minicomm::launch_moe_combine(comb_ch, plan, d_num_tokens, d_out, stream, kTimeoutNs);
+        minicomm::launch_moe_route_plan(g, shape, d_topk, d_num_tokens, plan, stream);
+        minicomm::launch_moe_dispatch(g, ctrl, shape, src_tokens, meta, plan, d_topk, d_weights,
+                                      d_num_tokens, recv, stream, kTimeoutNs);
+        minicomm::launch_moe_combine(g, ctrl, shape, partial_out, plan, d_num_tokens, d_out, stream,
+                                     kTimeoutNs);
       };
       for (int i = 0; i < warmup; ++i) run_eager();
       CUDA_OK(cudaStreamSynchronize(stream));
