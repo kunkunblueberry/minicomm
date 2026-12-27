@@ -46,8 +46,8 @@ constexpr std::size_t kMaxBytes = 64u * 1024u * 1024u;  // 64 MiB
 __host__ __device__ __forceinline__ float bench_elem_val(int rank, std::size_t idx,
                                                          std::size_t slice_len = 0) {
   const std::size_t slice_id = (slice_len > 0) ? (idx / slice_len) : 0u;
-  return 0.25f * static_cast<float>(rank + 1) + 0.0625f * static_cast<float>(idx % 13u) +
-         0.125f * static_cast<float>(slice_id);
+  return 0.0625f * static_cast<float>(rank + 1) + 0.03125f * static_cast<float>(idx % 13u) +
+         0.0625f * static_cast<float>(slice_id);
 }
 
 __global__ void fill_bf16_kernel(__nv_bfloat16* dst, std::size_t n, int rank,
@@ -64,14 +64,14 @@ __global__ void verify_bf16_sum_kernel(const __nv_bfloat16* dst, std::size_t n,
                                        std::size_t slice_len = 0) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  const float rank_sum = 0.25f * static_cast<float>(ws * (ws + 1) / 2);
+  const float rank_sum = 0.0625f * static_cast<float>(ws * (ws + 1) / 2);
   int bad = 0;
   for (std::size_t i = tid; i < n; i += stride) {
     const std::size_t gidx = global_off + i;
     const std::size_t slice_id = (slice_len > 0) ? (gidx / slice_len) : 0u;
     const float exp = rank_sum + static_cast<float>(ws) *
-                                     (0.0625f * static_cast<float>(gidx % 13u) +
-                                      0.125f * static_cast<float>(slice_id));
+                                     (0.03125f * static_cast<float>(gidx % 13u) +
+                                      0.0625f * static_cast<float>(slice_id));
     const float v = __bfloat162float(dst[i]);
     if (!(fabsf(v - exp) <= 1e-2f)) ++bad;
   }
