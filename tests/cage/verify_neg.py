@@ -82,6 +82,82 @@ def run_case(cxx, cuda_includes, source_root, cage_dir, tmp_dir, filename, mode,
     return False, f"{filename}: unknown mode {mode}"
 
 
+STRUCT_NEG_CASES = [
+    (
+        "neg_unauthorized_struct.cuh",
+        "namespace minicomm { struct FakeChannel { void* p; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_dup_topology.cuh",
+        "namespace minicomm { struct MoEShape { int rank; int world_size; int max_tokens; }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_nested_bag.cuh",
+        "namespace minicomm { struct MoERoutePlan { PeerMem data; PeerCtrl ctrl; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_inherit_bag.cuh",
+        "namespace minicomm { struct MoERoutePlan : PeerMem { int x; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_class_bypass.cuh",
+        "namespace minicomm { class SneakyChannel { void* p; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_kernel_param.cuh",
+        "namespace minicomm { __global__ void bad_k(PeerBufferView v) {} }\n",
+        "forbidden-kernel-param",
+    ),
+    (
+        "neg_line_limit.cuh",
+        "// pad\n" * 501,
+        "header-line-limit",
+    ),
+]
+
+
+def run_struct_cage_tests(source_root, tmp_dir):
+    checker = source_root / "cmake" / "check_structs.py"
+    failures = 0
+
+    # Positive check against real include/minicomm/
+    pos = subprocess.run(
+        [sys.executable, str(checker), "--include-dir", str(source_root / "include" / "minicomm")],
+        capture_output=True,
+        text=True,
+    )
+    if pos.returncode != 0:
+        sys.stderr.write(f"[cage] struct_pos_real: FAIL:\n{pos.stderr}\n")
+        failures += 1
+    else:
+        sys.stdout.write("[cage] struct_pos_real: PASS (include/minicomm clean)\n")
+
+    # Negative checks: each rule verified independently so deleting any rule fails CTest.
+    for filename, content, expected_err in STRUCT_NEG_CASES:
+        case_dir = tmp_dir / filename.replace(".", "_")
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / filename).write_text(content, encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(checker), "--include-dir", str(case_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 or expected_err not in res.stderr:
+            sys.stderr.write(
+                f"[cage] {filename}: expected failure containing '{expected_err}', "
+                f"rc={res.returncode}, stderr:\n{res.stderr}\n"
+            )
+            failures += 1
+        else:
+            sys.stdout.write(f"[cage] {filename}: PASS (struct blocked: {expected_err})\n")
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source-root", required=True)
@@ -110,6 +186,7 @@ def main():
             stream.write(f"[cage] {msg}\n")
             if not ok:
                 failures += 1
+        failures += run_struct_cage_tests(source_root, tmp_dir)
 
     return 0 if failures == 0 else 1
 

@@ -45,6 +45,12 @@ add_library(minicomm STATIC
 target_include_directories(minicomm PUBLIC "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(minicomm PUBLIC CUDA::cudart CUDA::cuda_driver)
 minicomm_enforce_cage(minicomm)
+add_custom_command(TARGET minicomm POST_BUILD
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/check_structs.py"
+          --include-dir "${CMAKE_SOURCE_DIR}/include/minicomm"
+          --artifact "$<TARGET_FILE:minicomm>"
+  COMMENT "[iron-cage] Checking orthogonal POD struct invariants"
+  VERBATIM)
 
 add_library(minicomm_wrap_hooks STATIC
   src/wrap_hooks.cpp)
