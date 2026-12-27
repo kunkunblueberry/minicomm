@@ -82,6 +82,116 @@ def run_case(cxx, cuda_includes, source_root, cage_dir, tmp_dir, filename, mode,
     return False, f"{filename}: unknown mode {mode}"
 
 
+STRUCT_NEG_CASES = [
+    (
+        "neg_unauthorized_struct.cuh",
+        "namespace minicomm { struct FakeChannel { void* p; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_comment_digit_attr.cuh",
+        "namespace minicomm { constexpr int kN = 1'000; struct/**/[[nodiscard]] Sneaky final { int x; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "resources.hpp",
+        "namespace minicomm { struct CommResources { struct BufferSlot { PeerBufferView v; }; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_dup_rank_brace.cuh",
+        "namespace minicomm { struct MoEShape { alignas(4) int rank{}; int max_tokens; }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_dup_rank_paren_init.cuh",
+        "namespace minicomm { struct MoEShape { int rank = int(0); }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_dup_world_size_multi.cuh",
+        "namespace minicomm { struct MoEShape { int x = 0, world_size = 1; }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_nested_bag.cuh",
+        "namespace minicomm { struct MoERoutePlan { void f() {} alignas(16) PeerMem data{}; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_nested_elaborated.cuh",
+        "namespace minicomm { struct MoERoutePlan { struct PeerMem data{}; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_inherit_bag.cuh",
+        "namespace minicomm { struct MoERoutePlan : PeerMem { int x; }; }\n",
+        "nested-pod-bag",
+    ),
+    (
+        "neg_class_bypass.cuh",
+        "namespace minicomm { class SneakyChannel final { void* p; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_kernel_param.cuh",
+        "namespace minicomm { __global__ __launch_bounds__(128) void bad_k(PeerBufferView v) {} }\n",
+        "forbidden-kernel-param",
+    ),
+    (
+        "neg_line_limit.cuh",
+        "// pad\n" * 501,
+        "header-line-limit",
+    ),
+]
+
+
+def run_struct_cage_tests(source_root, tmp_dir):
+    checker = source_root / "cmake" / "check_structs.py"
+    failures = 0
+
+    # Positive check against real include/minicomm/
+    pos = subprocess.run(
+        [sys.executable, str(checker), "--include-dir", str(source_root / "include" / "minicomm")],
+        capture_output=True,
+        text=True,
+    )
+    if pos.returncode != 0:
+        sys.stderr.write(f"[cage] struct_pos_real: FAIL:\n{pos.stderr}\n")
+        failures += 1
+    else:
+        sys.stdout.write("[cage] struct_pos_real: PASS (include/minicomm clean)\n")
+
+    # Negative checks: each rule & edge case verified independently + --artifact deletion.
+    for filename, content, expected_err in STRUCT_NEG_CASES:
+        case_dir = tmp_dir / filename.replace(".", "_")
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / filename).write_text(content, encoding="utf-8")
+        dummy_art = case_dir / "libdummy.a"
+        dummy_art.write_text("dummy", encoding="utf-8")
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(checker),
+                "--include-dir",
+                str(case_dir),
+                "--artifact",
+                str(dummy_art),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 or expected_err not in res.stderr or dummy_art.exists():
+            sys.stderr.write(
+                f"[cage] {filename}: expected failure containing '{expected_err}' and artifact "
+                f"deleted, rc={res.returncode}, art_exists={dummy_art.exists()}, stderr:\n{res.stderr}\n"
+            )
+            failures += 1
+        else:
+            sys.stdout.write(f"[cage] {filename}: PASS (struct blocked + artifact removed: {expected_err})\n")
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source-root", required=True)
@@ -110,6 +220,7 @@ def main():
             stream.write(f"[cage] {msg}\n")
             if not ok:
                 failures += 1
+        failures += run_struct_cage_tests(source_root, tmp_dir)
 
     return 0 if failures == 0 else 1
 
