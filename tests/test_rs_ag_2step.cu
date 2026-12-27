@@ -351,12 +351,16 @@ int run_death_tests() {
                                          nullptr);
   });
   fails += expect_abort("ag_send_bytes_overflow", [&]() {
-    // Use low dummy addresses with src.bytes == sb so removing the overflow guard would NOT fail
-    // on src capacity or address wraparound!
+    // Place ctrl (0x10000/0x20000) and dst (0x40000) strictly BELOW src (0x100000/0x200000)
+    // with src.bytes == sb so removing the overflow guard passes all overlap/capacity checks!
     const std::size_t sb = (static_cast<std::size_t>(-1) / 2u) + 1u;
+    minicomm::PeerCtrl lo_ctrl{{reinterpret_cast<minicomm::ChannelCtrl*>(0x10000ULL),
+                                reinterpret_cast<minicomm::ChannelCtrl*>(0x20000ULL)},
+                               sizeof(minicomm::ChannelCtrl), 2};
     minicomm::PeerMem big_src{{reinterpret_cast<void*>(0x100000ULL),
                                reinterpret_cast<void*>(0x200000ULL)}, sb};
-    minicomm::launch_all_gather(g, ctrl, big_src, reinterpret_cast<void*>(0x300000ULL), sb, nullptr);
+    minicomm::launch_all_gather(g, lo_ctrl, big_src, reinterpret_cast<void*>(0x40000ULL), sb,
+                                nullptr);
   });
   if (fails == 0) {
     std::printf("[rs_ag_2step] PASS (5/5 SIGABRT death tests)\n");
