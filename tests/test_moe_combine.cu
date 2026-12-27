@@ -108,7 +108,8 @@ void gen_inputs(const minicomm::MoEConfig& cfg, int r, int sc, int& out_T,
   const int k_top = cfg.top_k;
   const int h = cfg.hidden_dim;
 
-  out_T = (sc == 0) ? ((r == 0) ? 0 : (1 + (r % 4))) : (sc == 1 ? 16 : cfg.max_tokens_per_rank);
+  out_T = (sc == 0) ? ((r == 0) ? 0 : std::min(1 + (r % 4), cfg.max_tokens_per_rank))
+                    : (sc == 1 ? std::min(16, cfg.max_tokens_per_rank) : cfg.max_tokens_per_rank);
   out_topk.assign(static_cast<std::size_t>(out_T) * k_top, 0);
   out_w.assign(static_cast<std::size_t>(out_T) * k_top, 0.0f);
   out_x.assign(static_cast<std::size_t>(out_T) * h, 0);
@@ -143,14 +144,16 @@ void gen_inputs(const minicomm::MoEConfig& cfg, int r, int sc, int& out_T,
   }
 }
 
-void run_rank(int rank, int world_size, const std::string& uds_base, bool run_bench) {
+void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_base,
+              bool run_bench, int max_m_override) {
   minicomm::CommResources res;
-  res.init(minicomm::ResourceConfig{rank, world_size, rank, uds_base + "_res.sock", 15000});
+  res.init(minicomm::ResourceConfig{rank, world_size, rank + gpu_offset, uds_base + "_res.sock",
+                                    15000});
 
   const int num_experts = 256;
   const int top_k = 8;
   const int hidden_dim = run_bench ? 7168 : 1024;
-  const int max_m = run_bench ? 512 : 64;
+  const int max_m = (max_m_override > 0) ? max_m_override : (run_bench ? 512 : 64);
   minicomm::MoEConfig cfg{world_size, rank, num_experts, top_k, hidden_dim, max_m};
 
   cudaStream_t stream = nullptr;
@@ -322,22 +325,25 @@ void run_rank(int rank, int world_size, const std::string& uds_base, bool run_be
 
     if (rank == 0) {
       std::printf(
-          "[moe_combine] PASS (W=%d, empty/hotspot/full bit-exact BF16-sim oracle, "
+          "[moe_combine] PASS (W=%d M=%d, empty/hotspot/full bit-exact BF16-sim oracle, "
           "rank0_max_fp32_err=%.5f, 6x verified dynamic-T Graph, wrap +0)\n",
-          world_size, max_fp32_err);
+          world_size, max_m, max_fp32_err);
       std::fflush(stdout);
     }
   } else {
-    // End-to-end Dispatch + Combine benchmark (H=7168, K=8, E=256, T=1/8/64/512) with worst-rank timing.
+    // End-to-end Dispatch + Combine benchmark (H=7168, K=8, E=256) with worst-rank timing.
     minicomm::Bootstrap boot;
     boot.init(rank, world_size, uds_base + "_bench.sock", 15000);
-    const int t_list[] = {1, 8, 64, 512};
+    const std::vector<int> t_list = (max_m <= 1) ? std::vector<int>{1}
+                                                 : std::vector<int>{1, 8, 64, 512};
     if (rank == 0) {
-      std::printf("\n=== MoE Dispatch+Combine W=%d (BF16 H=7168 K=8 E=256, Eager) ===\n",
-                  world_size);
-      std::printf("%-6s | %10s | %12s | %12s\n", "T/rank", "Total us", "UniqRemRows", "EffRemBW");
+      std::printf("\n=== MoE Dispatch+Combine W=%d M=%d (BF16 H=7168 K=8 E=256, %s) ===\n",
+                  world_size, max_m, (max_m <= 1) ? "Decode-Fused 1-CTA" : "Multi-CTA 3-kernel");
+      std::printf("%-6s | %10s | %10s | %12s | %12s\n", "T/rank", "Eager us", "Graph us",
+                  "UniqRemRows", "EffRemBW");
     }
     for (int T : t_list) {
+      if (T > max_m) continue;
       std::vector<int> h_topk(static_cast<std::size_t>(T) * top_k);
       std::vector<float> h_w(static_cast<std::size_t>(T) * top_k, 1.0f / top_k);
       const int e_per = num_experts / world_size;
@@ -364,35 +370,52 @@ void run_rank(int rank, int world_size, const std::string& uds_base, bool run_be
 
       const int warmup = 10;
       const int iters = (T <= 64) ? 100 : 30;
-      for (int i = 0; i < warmup; ++i) {
+      auto run_eager = [&]() {
         minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
         minicomm::launch_moe_dispatch(disp_ch, plan, d_topk, d_weights, d_num_tokens, recv, stream,
                                       kTimeoutNs);
         minicomm::launch_moe_combine(comb_ch, plan, d_num_tokens, d_out, stream, kTimeoutNs);
-      }
+      };
+      for (int i = 0; i < warmup; ++i) run_eager();
       CUDA_OK(cudaStreamSynchronize(stream));
       boot.barrier();
       const auto t0 = std::chrono::steady_clock::now();
-      for (int i = 0; i < iters; ++i) {
-        minicomm::launch_moe_route_plan(cfg, d_topk, d_num_tokens, plan, stream);
-        minicomm::launch_moe_dispatch(disp_ch, plan, d_topk, d_weights, d_num_tokens, recv, stream,
-                                      kTimeoutNs);
-        minicomm::launch_moe_combine(comb_ch, plan, d_num_tokens, d_out, stream, kTimeoutNs);
-      }
+      for (int i = 0; i < iters; ++i) run_eager();
       CUDA_OK(cudaStreamSynchronize(stream));
       const auto t1 = std::chrono::steady_clock::now();
-      const double my_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
-      double all_us[minicomm::kMaxRanks]{};
-      boot.allgather(&my_us, all_us, sizeof(double));
-      double worst_us = 0.0;
-      for (int r = 0; r < world_size; ++r) worst_us = std::max(worst_us, all_us[r]);
+      const double my_eager = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
 
-      // Two trips (Dispatch + Combine) * unique remote token-rank rows * (2 * H) bytes.
+      cudaGraph_t bg = nullptr;
+      cudaGraphExec_t bge = nullptr;
+      CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+      run_eager();
+      CUDA_OK(cudaStreamEndCapture(stream, &bg));
+      CUDA_OK(cudaGraphInstantiate(&bge, bg, nullptr, nullptr, 0));
+      for (int i = 0; i < warmup; ++i) CUDA_OK(cudaGraphLaunch(bge, stream));
+      CUDA_OK(cudaStreamSynchronize(stream));
+      boot.barrier();
+      const auto g0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; ++i) CUDA_OK(cudaGraphLaunch(bge, stream));
+      CUDA_OK(cudaStreamSynchronize(stream));
+      const auto g1 = std::chrono::steady_clock::now();
+      CUDA_OK(cudaGraphExecDestroy(bge));
+      CUDA_OK(cudaGraphDestroy(bg));
+      const double my_graph = std::chrono::duration<double, std::micro>(g1 - g0).count() / iters;
+
+      double all_e[minicomm::kMaxRanks]{}, all_g[minicomm::kMaxRanks]{};
+      boot.allgather(&my_eager, all_e, sizeof(double));
+      boot.allgather(&my_graph, all_g, sizeof(double));
+      double worst_e = 0.0, worst_g = 0.0;
+      for (int r = 0; r < world_size; ++r) {
+        worst_e = std::max(worst_e, all_e[r]);
+        worst_g = std::max(worst_g, all_g[r]);
+      }
+
       const double eff_gb =
           2.0 * static_cast<double>(uniq_remote) * static_cast<double>(hidden_dim * 2) / 1e9;
       if (rank == 0) {
-        std::printf("%-6d | %8.2f us | %12zu | %9.1f GB/s\n", T, worst_us, uniq_remote,
-                    eff_gb / (worst_us * 1e-6));
+        std::printf("%-6d | %7.2f us | %7.2f us | %12zu | %9.1f GB/s\n", T, worst_e, worst_g,
+                    uniq_remote, eff_gb / (worst_g * 1e-6));
         std::fflush(stdout);
       }
     }
@@ -413,22 +436,23 @@ void run_rank(int rank, int world_size, const std::string& uds_base, bool run_be
   std::exit(0);
 }
 
-int run_world(int world_size, bool run_bench) {
+int run_world(int world_size, int gpu_offset, bool run_bench, int max_m_override) {
   const std::string uds_base = "/tmp/minicomm_moe_comb_" +
                                std::to_string(static_cast<long>(::getpid())) + "_w" +
-                               std::to_string(world_size);
+                               std::to_string(world_size) + "_m" + std::to_string(max_m_override);
   pid_t pids[minicomm::kMaxRanks]{};
   for (int r = 0; r < world_size; ++r) {
     const pid_t pid = ::fork();
     if (pid < 0) return 1;
-    if (pid == 0) run_rank(r, world_size, uds_base, run_bench);
+    if (pid == 0) run_rank(r, world_size, gpu_offset, uds_base, run_bench, max_m_override);
     pids[r] = pid;
   }
   int fails = 0;
   for (int r = 0; r < world_size; ++r) {
     int st = 0;
     if (::waitpid(pids[r], &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-      std::fprintf(stderr, "[moe_combine] W=%d rank %d failed (status=0x%x)\n", world_size, r, st);
+      std::fprintf(stderr, "[moe_combine] W=%d M=%d rank %d failed (status=0x%x)\n", world_size,
+                   max_m_override, r, st);
       ++fails;
     }
   }
@@ -439,23 +463,36 @@ int run_world(int world_size, bool run_bench) {
 
 int main(int argc, char** argv) {
   int max_w = 2;
+  int gpu_offset = 0;
+  int max_m_override = 0;
   bool run_bench = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench") == 0) {
       run_bench = true;
+    } else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) {
+      gpu_offset = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--max-m") == 0 && i + 1 < argc) {
+      max_m_override = std::atoi(argv[++i]);
     } else {
       max_w = std::atoi(argv[i]);
     }
   }
-  if (max_w < 1 || max_w > minicomm::kMaxRanks) return 1;
+  if (max_w < 1 || max_w > minicomm::kMaxRanks || gpu_offset < 0 ||
+      gpu_offset > minicomm::kMaxRanks - max_w) {
+    return 1;
+  }
   int fails = 0;
   if (run_bench) {
-    fails += run_world(max_w, true);
+    fails += run_world(max_w, gpu_offset, true, max_m_override);
   } else {
-    fails += run_world(1, false);
-    if (max_w >= 2) fails += run_world(2, false);
-    if (max_w >= 4) fails += run_world(4, false);
-    if (max_w >= 8) fails += run_world(8, false);
+    // Cover M=1 (single-CTA fused Decode) AND M=2 (3-kernel boundary+1) + M=16.
+    fails += run_world(1, gpu_offset, false, 1);
+    if (max_w >= 2) {
+      fails += run_world(2, gpu_offset, false, 1);
+      fails += run_world(2, gpu_offset, false, 2);
+    }
+    if (max_w >= 4) fails += run_world(4, gpu_offset, false, 1);
+    if (max_w >= 8) fails += run_world(8, gpu_offset, false, 1);
   }
   return fails == 0 ? 0 : 1;
 }
