@@ -362,15 +362,17 @@ __global__ inline void direct_pull_ack_kernel(DirectAllToAllChannel ch, std::uin
 }
 
 // Stream-ordered, CUDA Graph-capturable zero-copy Direct Pull AllToAll.
-// Requires `local_dst` disjoint from `ch.src.ptrs[me]` (forbids in-place/partial overlap because
-// remote peers concurrently read `ch.src.ptrs[me]`). Supports `peer_bytes == 0` and `W == 1`.
+// Requires `local_dst` disjoint from `ch.src.ptrs[me]` and `ch.ctrl.ptrs[me]`.
+// `max_ctas` caps total grid CTAs across all `ws` peers (default 96; e.g. 24 for GEMM overlap).
 inline void launch_all_to_all_direct(const DirectAllToAllChannel& ch, void* local_dst,
                                      std::size_t peer_bytes, cudaStream_t stream,
-                                     std::uint64_t timeout_ns = 5000000000ULL) {
+                                     std::uint64_t timeout_ns = 5000000000ULL,
+                                     int max_ctas = 96) {
   const int ws = ch.src.world_size;
   const int me = ch.src.rank;
-  if (peer_bytes > ch.src.bytes / static_cast<std::size_t>(ws)) {
-    std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: peer_bytes OOB\n");
+  if (max_ctas <= 0 || max_ctas > 65535 ||
+      peer_bytes > ch.src.bytes / static_cast<std::size_t>(ws)) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: invalid args\n");
     std::fflush(stderr);
     std::abort();
   }
@@ -398,9 +400,14 @@ inline void launch_all_to_all_direct(const DirectAllToAllChannel& ch, void* loca
     direct_pull_fused_kernel<<<1, 256, 0, stream>>>(ch, local_dst, peer_bytes, timeout_ns);
     return;
   }
+  if (max_ctas < ws) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: max_ctas < W\n");
+    std::fflush(stderr);
+    std::abort();
+  }
 
-  const int ctas_per_peer =
-      (peer_bytes >= (1u << 20)) ? ((96 / ws > 0) ? (96 / ws) : 1) : ((32 / ws > 0) ? (32 / ws) : 1);
+  const int budget = (peer_bytes >= (1u << 20)) ? max_ctas : ((max_ctas < 32) ? max_ctas : 32);
+  const int ctas_per_peer = budget / ws;
   if (ws > 1) {
     direct_pull_ready_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
   }
