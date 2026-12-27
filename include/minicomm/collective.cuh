@@ -400,9 +400,14 @@ inline void launch_all_to_all_direct(const DirectAllToAllChannel& ch, void* loca
     direct_pull_fused_kernel<<<1, 256, 0, stream>>>(ch, local_dst, peer_bytes, timeout_ns);
     return;
   }
+  if (max_ctas < ws) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL launch_all_to_all_direct: max_ctas < W\n");
+    std::fflush(stderr);
+    std::abort();
+  }
 
   const int budget = (peer_bytes >= (1u << 20)) ? max_ctas : ((max_ctas < 32) ? max_ctas : 32);
-  const int ctas_per_peer = (budget / ws > 0) ? (budget / ws) : 1;
+  const int ctas_per_peer = budget / ws;
   if (ws > 1) {
     direct_pull_ready_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
   }

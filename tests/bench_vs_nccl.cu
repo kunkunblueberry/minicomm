@@ -313,15 +313,23 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
 
   const std::size_t peer_sizes[] = {4096, 65536, 1u << 20, 16u << 20};
   if (rank == 0) {
-    std::printf("\n=== ALL-TO-ALL W=%d (%s, NCCL-UBR vs Direct 24/96 CTA, verified 0 errs) ===\n",
-                world_size, use_graph ? "CUDA Graph" : "Eager");
-    std::printf("%-10s | %9s %9s | %9s %9s | %9s %9s | %8s\n", "PeerBytes", "UBR us", "UBR BW",
-                "MC24 us", "MC24 BW", "MC96 us", "MC96 BW", "96/UBR");
+    std::printf(
+        "\n=== ALL-TO-ALL W=%d (%s, NCCL-reg vs Direct, verified 0 errs) ===\n",
+        world_size, use_graph ? "CUDA Graph" : "Eager");
+    std::printf("%-10s | %9s %9s | %9s %9s | %9s %9s | %10s\n", "PeerBytes", "NCCL us", "NCCL BW",
+                "Cap24 us", "Cap24 BW", "Cap96 us", "Cap96 BW", "CTAs(24/96)");
   }
 
   for (std::size_t pb : peer_sizes) {
     const int warmup = (pb <= 65536) ? 20 : 5;
     const int iters = (pb <= 65536) ? 200 : 30;
+    const int actual_24 = (pb <= minicomm::kDirectPullFusedMaxBytes)
+                              ? 1
+                              : (world_size * (24 / world_size));
+    const int actual_96 =
+        (pb <= minicomm::kDirectPullFusedMaxBytes)
+            ? 1
+            : (world_size * (((pb >= (1u << 20)) ? 96 : 32) / world_size));
 
     const double nccl_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
       NCCL_CHECK(ncclGroupStart());
@@ -348,8 +356,8 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
     const double mc24_bw = remote_gb / (mc24_us * 1e-6);
     const double mc96_bw = remote_gb / (mc96_us * 1e-6);
     if (rank == 0) {
-      std::printf("%-10zu | %9.2f %7.1fGB | %9.2f %7.1fGB | %9.2f %7.1fGB | %7.1f%%\n", pb,
-                  nccl_us, nccl_bw, mc24_us, mc24_bw, mc96_us, mc96_bw, (mc96_bw / nccl_bw) * 100.0);
+      std::printf("%-10zu | %9.2f %7.1fGB | %9.2f %7.1fGB | %9.2f %7.1fGB | %4d/%-4d\n", pb,
+                  nccl_us, nccl_bw, mc24_us, mc24_bw, mc96_us, mc96_bw, actual_24, actual_96);
       std::fflush(stdout);
     }
   }
@@ -395,6 +403,15 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& mode,
   std::exit(0);
 }
 
+bool parse_int_strict(const char* s, int* out) {
+  if (s == nullptr || *s == '\0') return false;
+  char* end = nullptr;
+  const long v = std::strtol(s, &end, 10);
+  if (*end != '\0' || v < 0 || v > 1000000) return false;
+  *out = static_cast<int>(v);
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -404,17 +421,25 @@ int main(int argc, char** argv) {
   bool use_graph = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
-      world_size = std::atoi(argv[++i]);
+      if (!parse_int_strict(argv[++i], &world_size)) {
+        std::fprintf(stderr, "[bench] FATAL: invalid --world integer\n");
+        return 1;
+      }
     } else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) {
-      gpu_offset = std::atoi(argv[++i]);
+      if (!parse_int_strict(argv[++i], &gpu_offset)) {
+        std::fprintf(stderr, "[bench] FATAL: invalid --gpu-offset integer\n");
+        return 1;
+      }
     } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
       mode = argv[++i];
     } else if (std::strcmp(argv[i], "--graph") == 0 && i + 1 < argc) {
-      use_graph = (std::atoi(argv[++i]) != 0);
+      int g = 0;
+      if (!parse_int_strict(argv[++i], &g)) return 1;
+      use_graph = (g != 0);
     }
   }
   if (world_size < 1 || world_size > minicomm::kMaxRanks || gpu_offset < 0 ||
-      gpu_offset + world_size > minicomm::kMaxRanks) {
+      gpu_offset > minicomm::kMaxRanks - world_size) {
     std::fprintf(stderr, "[bench] FATAL: --world %d --gpu-offset %d out of range [1..%d]\n",
                  world_size, gpu_offset, minicomm::kMaxRanks);
     return 1;
