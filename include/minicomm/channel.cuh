@@ -27,10 +27,11 @@ static_assert(sizeof(ChannelCtrl) == 4224, "ChannelCtrl must be 128 + 2*8*128 + 
 static_assert(std::is_trivially_copyable_v<ChannelCtrl>,
               "ChannelCtrl must be trivially copyable POD");
 
-// Orthogonal synchronization control-block address book (72 B).
+// Orthogonal synchronization control-block address book (80 B: ptrs + registered bytes + fixed depth).
 struct PeerCtrl {
   ChannelCtrl* ptrs[kMaxRanks];
   std::size_t bytes;
+  int depth;
 };
 
 static_assert(std::is_trivially_copyable_v<PeerCtrl>, "PeerCtrl must be trivially copyable POD");
@@ -39,10 +40,12 @@ inline bool valid_group(const CommGroup& g) noexcept {
   return g.world_size >= 1 && g.world_size <= kMaxRanks && g.rank >= 0 && g.rank < g.world_size;
 }
 
-inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem) noexcept {
-  bool ok = valid_group(g) && ctrl_mem.bytes >= sizeof(ChannelCtrl);
+inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem,
+                               int depth = 2) noexcept {
+  bool ok = valid_group(g) && (depth == 1 || depth == 2) && ctrl_mem.bytes >= sizeof(ChannelCtrl);
   PeerCtrl pc{};
   pc.bytes = ctrl_mem.bytes;
+  pc.depth = depth;
   for (int r = 0; ok && r < g.world_size; ++r) {
     if (ctrl_mem.ptrs[r] == nullptr ||
         (reinterpret_cast<std::uintptr_t>(ctrl_mem.ptrs[r]) & (alignof(ChannelCtrl) - 1)) != 0u) {
@@ -52,7 +55,7 @@ inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem) noex
     pc.ptrs[r] = static_cast<ChannelCtrl*>(ctrl_mem.ptrs[r]);
   }
   if (!ok) {
-    std::fprintf(stderr, "[minicomm][channel] FATAL make_peer_ctrl: invalid group/ctrl_mem\n");
+    std::fprintf(stderr, "[minicomm][channel] FATAL make_peer_ctrl: invalid group/ctrl_mem/depth\n");
     std::fflush(stderr);
     std::abort();
   }
@@ -62,7 +65,8 @@ inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem) noex
 inline void validate_peer_mem_disjoint_ctrl(const CommGroup& g, const PeerMem& mem,
                                             const PeerCtrl& ctrl, std::size_t min_bytes,
                                             std::size_t align_mask = 0u) noexcept {
-  bool ok = valid_group(g) && ctrl.bytes >= sizeof(ChannelCtrl) && mem.bytes >= min_bytes;
+  bool ok = valid_group(g) && (ctrl.depth == 1 || ctrl.depth == 2) &&
+            ctrl.bytes >= sizeof(ChannelCtrl) && mem.bytes >= min_bytes;
   for (int r = 0; ok && r < g.world_size; ++r) {
     if (mem.ptrs[r] == nullptr || ctrl.ptrs[r] == nullptr ||
         (reinterpret_cast<std::uintptr_t>(mem.ptrs[r]) & align_mask) != 0u) {
@@ -105,42 +109,42 @@ __device__ __forceinline__ std::uint8_t* ring_slot_ptr(const PeerMem& data, int 
 }
 
 // Phase 1: Before writing slot `s` for epoch `e`, wait until every peer `dst` has acked `e - depth`.
-__global__ inline void channel_wait_ack_kernel(CommGroup g, PeerCtrl ctrl, int depth,
+__global__ inline void channel_wait_ack_kernel(CommGroup g, PeerCtrl ctrl,
                                                std::uint64_t timeout_ns) {
   const int r = static_cast<int>(threadIdx.x);
   if (blockIdx.x != 0 || r >= g.world_size || r == g.rank) return;
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const std::uint64_t d = static_cast<std::uint64_t>(depth);
+  const std::uint64_t d = static_cast<std::uint64_t>(ctrl.depth);
   if (e <= d) return;
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   wait_sys(&ctrl.ptrs[g.rank]->ack[s][r].value, e - d, timeout_ns);
 }
 
 // Phase 2: After prior stream kernels finish pushing payload into slot `s`, publish ready = e.
-__global__ inline void channel_publish_ready_kernel(CommGroup g, PeerCtrl ctrl, int depth) {
+__global__ inline void channel_publish_ready_kernel(CommGroup g, PeerCtrl ctrl) {
   const int dst = static_cast<int>(threadIdx.x);
   if (blockIdx.x != 0 || dst >= g.world_size || dst == g.rank) return;
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   signal_sys(&ctrl.ptrs[dst]->ready[s][g.rank].value, e);
 }
 
 // Phase 3: Wait until every peer `src` has published ready >= e for slot `s`.
-__global__ inline void channel_wait_ready_kernel(CommGroup g, PeerCtrl ctrl, int depth,
+__global__ inline void channel_wait_ready_kernel(CommGroup g, PeerCtrl ctrl,
                                                  std::uint64_t timeout_ns) {
   const int src = static_cast<int>(threadIdx.x);
   if (blockIdx.x != 0 || src >= g.world_size || src == g.rank) return;
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   wait_sys(&ctrl.ptrs[g.rank]->ready[s][src].value, e, timeout_ns);
 }
 
 // Phase 4: After all local consumers finish reading slot `s`, return ack = e to every peer `src`.
-__global__ inline void channel_send_ack_kernel(CommGroup g, PeerCtrl ctrl, int depth) {
+__global__ inline void channel_send_ack_kernel(CommGroup g, PeerCtrl ctrl) {
   const int src = static_cast<int>(threadIdx.x);
   if (blockIdx.x != 0 || src >= g.world_size || src == g.rank) return;
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   signal_sys(&ctrl.ptrs[src]->ack[s][g.rank].value, e);
 }
 
@@ -153,9 +157,9 @@ __global__ inline void channel_advance_seq_kernel(CommGroup g, PeerCtrl ctrl) {
 
 // Multi-CTA Push for all peers (including local self-copy to `local_dst + me * peer_bytes`).
 __global__ inline void channel_push_all_kernel(CommGroup g, PeerCtrl ctrl, PeerMem data,
-                                               std::size_t slot_peer_stride, int depth,
-                                               const void* local_src, void* local_dst,
-                                               std::size_t peer_bytes, int ctas_per_peer) {
+                                               std::size_t slot_peer_stride, const void* local_src,
+                                               void* local_dst, std::size_t peer_bytes,
+                                               int ctas_per_peer) {
   if (peer_bytes > slot_peer_stride || ctas_per_peer <= 0) __trap();
   const int dst = static_cast<int>(blockIdx.x) / ctas_per_peer;
   if (dst >= g.world_size) return;
@@ -175,16 +179,15 @@ __global__ inline void channel_push_all_kernel(CommGroup g, PeerCtrl ctrl, PeerM
     return;
   }
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   put_bytes(ring_slot_ptr(data, g.world_size, slot_peer_stride, dst, s, me), src_slice, peer_bytes,
             tid, nthreads);
 }
 
 // Multi-CTA local consume from remote peers' incoming slots into `local_dst + src * peer_bytes`.
 __global__ inline void channel_consume_all_kernel(CommGroup g, PeerCtrl ctrl, PeerMem data,
-                                                  std::size_t slot_peer_stride, int depth,
-                                                  void* local_dst, std::size_t peer_bytes,
-                                                  int ctas_per_peer) {
+                                                  std::size_t slot_peer_stride, void* local_dst,
+                                                  std::size_t peer_bytes, int ctas_per_peer) {
   if (peer_bytes > slot_peer_stride || ctas_per_peer <= 0) __trap();
   const int src = static_cast<int>(blockIdx.x) / ctas_per_peer;
   if (src >= g.world_size || src == g.rank) return;
@@ -194,7 +197,7 @@ __global__ inline void channel_consume_all_kernel(CommGroup g, PeerCtrl ctrl, Pe
 
   const int me = g.rank;
   const std::uint64_t e = ctrl_current_epoch(g, ctrl);
-  const int s = ctrl_slot_index(e, depth);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   auto* dst_slice =
       static_cast<std::uint8_t*>(local_dst) + static_cast<std::size_t>(src) * peer_bytes;
   put_bytes(dst_slice, ring_slot_ptr(data, g.world_size, slot_peer_stride, me, s, src), peer_bytes,
@@ -203,20 +206,20 @@ __global__ inline void channel_consume_all_kernel(CommGroup g, PeerCtrl ctrl, Pe
 
 // Stream-ordered, CUDA Graph-capturable Simple all-to-all exchange using GPU-resident `gpu_seq`.
 inline void launch_simple_exchange(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& data,
-                                   std::size_t slot_peer_stride, int depth, const void* local_src,
+                                   std::size_t slot_peer_stride, const void* local_src,
                                    void* local_dst, std::size_t peer_bytes, cudaStream_t stream,
                                    std::uint64_t timeout_ns = 5000000000ULL,
                                    int ctas_per_peer = 8) {
-  const bool valid_depth = (depth == 1 || depth == 2);
+  const bool valid_depth = (ctrl.depth == 1 || ctrl.depth == 2);
   if (!valid_group(g) || !valid_depth || slot_peer_stride == 0 || peer_bytes > slot_peer_stride ||
       ctas_per_peer <= 0 || ctas_per_peer > 65535 ||
-      slot_peer_stride > data.bytes / (static_cast<std::size_t>(depth) * g.world_size)) {
+      slot_peer_stride > data.bytes / (static_cast<std::size_t>(ctrl.depth) * g.world_size)) {
     std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: invalid args\n");
     std::fflush(stderr);
     std::abort();
   }
-  validate_peer_mem_disjoint_ctrl(g, data, ctrl,
-                                  static_cast<std::size_t>(depth) * g.world_size * slot_peer_stride);
+  validate_peer_mem_disjoint_ctrl(
+      g, data, ctrl, static_cast<std::size_t>(ctrl.depth) * g.world_size * slot_peer_stride);
   const int ws = g.world_size;
   if (peer_bytes > 0 && local_src != local_dst) {
     const std::size_t total_io = static_cast<std::size_t>(ws) * peer_bytes;
@@ -229,20 +232,20 @@ inline void launch_simple_exchange(const CommGroup& g, const PeerCtrl& ctrl, con
     }
   }
   if (ws > 1) {
-    channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, depth, timeout_ns);
+    channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
   }
   if (peer_bytes > 0) {
     channel_push_all_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(
-        g, ctrl, data, slot_peer_stride, depth, local_src, local_dst, peer_bytes, ctas_per_peer);
+        g, ctrl, data, slot_peer_stride, local_src, local_dst, peer_bytes, ctas_per_peer);
   }
   if (ws > 1) {
-    channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, depth);
-    channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, depth, timeout_ns);
+    channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl);
+    channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
     if (peer_bytes > 0) {
       channel_consume_all_kernel<<<ws * ctas_per_peer, 256, 0, stream>>>(
-          g, ctrl, data, slot_peer_stride, depth, local_dst, peer_bytes, ctas_per_peer);
+          g, ctrl, data, slot_peer_stride, local_dst, peer_bytes, ctas_per_peer);
     }
-    channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, depth);
+    channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl);
   }
   channel_advance_seq_kernel<<<1, 1, 0, stream>>>(g, ctrl);
 }

@@ -101,9 +101,9 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
 
   const auto g = res.group();
   const auto data = res.buffer_mem(data_id);
-  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), /*depth=*/2);
   const auto ll_mem = res.buffer_mem(ll_id);
-  minicomm::init_ll_buffer(res, ctrl, ll_mem, ll_stride, /*depth=*/2, stream, &data);
+  minicomm::init_ll_buffer(res, ctrl, ll_mem, ll_stride, stream, &data);
 
   // Explicitly assert EVERY byte of pre-poisoned external LL buffer was cleared to 0 before round 1!
   {
@@ -151,7 +151,7 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
       fill_a2a_src_kernel<<<32, 256, 0, stream>>>(d_src + kGuard, rank, world_size, c.peer_bytes,
                                                   c.salt);
     }
-    minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src + kGuard, d_dst + kGuard,
+    minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src + kGuard, d_dst + kGuard,
                                 c.peer_bytes, stream, &ll_mem, ll_stride, kTimeoutNs);
     verify_a2a_dst_kernel<<<32, 256, 0, stream>>>(d_dst, window, kGuard, rank, world_size,
                                                   c.peer_bytes, c.salt, d_errors);
@@ -176,14 +176,14 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
 
     // 1) 4 KiB/peer LL16 latency
     for (int i = 0; i < kWarmup; ++i) {
-      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src, d_dst, 4096, stream,
+      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src, d_dst, 4096, stream,
                                   &ll_mem, ll_stride, kTimeoutNs);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(7);
     res.barrier();
     const auto s0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kSmallIters; ++i) {
-      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src, d_dst, 4096, stream,
+      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src, d_dst, 4096, stream,
                                   &ll_mem, ll_stride, kTimeoutNs);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(7);
@@ -192,14 +192,14 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
 
     // 2) 16 MiB/peer Simple remote BW = algbw * (W-1)/W
     for (int i = 0; i < kWarmup; ++i) {
-      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src, d_dst, kBenchPeerBytes,
+      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src, d_dst, kBenchPeerBytes,
                                   stream, &ll_mem, ll_stride, kTimeoutNs);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(7);
     res.barrier();
     const auto l0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kLargeIters; ++i) {
-      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src, d_dst, kBenchPeerBytes,
+      minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src, d_dst, kBenchPeerBytes,
                                   stream, &ll_mem, ll_stride, kTimeoutNs);
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(7);
@@ -223,14 +223,14 @@ void run_rank(int rank, int world_size, const std::string& uds_path, bool run_be
   cudaGraphExec_t graph_exec = nullptr;
   if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) std::exit(5);
   fill_a2a_src_kernel<<<16, 256, 0, stream>>>(d_src + kGuard, rank, world_size, 4096, 90u);
-  minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src + kGuard, d_dst + kGuard,
-                              4096, stream, &ll_mem, ll_stride, kTimeoutNs);
+  minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src + kGuard, d_dst + kGuard, 4096,
+                              stream, &ll_mem, ll_stride, kTimeoutNs);
   verify_a2a_dst_kernel<<<16, 256, 0, stream>>>(
       d_dst + kGuard, static_cast<std::size_t>(world_size) * 4096, 0, rank, world_size, 4096, 90u,
       d_errors);
   fill_a2a_src_kernel<<<16, 256, 0, stream>>>(d_src + kGuard, rank, world_size, 16384, 91u);
-  minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, 2, d_src + kGuard, d_dst + kGuard,
-                              16384, stream, &ll_mem, ll_stride, kTimeoutNs);
+  minicomm::launch_all_to_all(g, ctrl, data, max_peer_bytes, d_src + kGuard, d_dst + kGuard, 16384,
+                              stream, &ll_mem, ll_stride, kTimeoutNs);
   verify_a2a_dst_kernel<<<16, 256, 0, stream>>>(
       d_dst + kGuard, static_cast<std::size_t>(world_size) * 16384, 0, rank, world_size, 16384,
       91u, d_errors);
@@ -316,11 +316,11 @@ int run_ll_guard_death_test(bool test_alias) {
     const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
     const int ll_id = res.alloc_buffer(32);  // Fits depth=1*stride=16, OOB for depth=2*stride=32
     const auto data = res.buffer_mem(data_id);
-    const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+    const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), /*depth=*/2);
     const auto ll_mem = test_alias ? data : res.buffer_mem(ll_id);
     const std::size_t stride = test_alias ? 16u : 32u;
-    minicomm::launch_all_to_all(g, ctrl, data, 1024, /*depth=*/2, nullptr, nullptr, 0, nullptr,
-                                &ll_mem, stride, kTimeoutNs);
+    minicomm::launch_all_to_all(g, ctrl, data, 1024, nullptr, nullptr, 0, nullptr, &ll_mem, stride,
+                                kTimeoutNs);
     std::exit(0);
   }
   int st = 0;

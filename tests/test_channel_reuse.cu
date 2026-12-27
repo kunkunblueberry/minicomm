@@ -77,7 +77,7 @@ int run_depth1_mutation_case(minicomm::CommResources& res, int rank, bool enable
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const auto g = res.group();
   const auto data = res.buffer_mem(data_id);
-  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), /*depth=*/1);
 
   if (cudaMemsetAsync(d_errors, 0, sizeof(int), stream) != cudaSuccess ||
       cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -89,20 +89,20 @@ int run_depth1_mutation_case(minicomm::CommResources& res, int rank, bool enable
   for (int r = 0; r < 2; ++r) {
     if (rank == 0) {
       if (enable_wait_ack) {
-        minicomm::channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, 1, kTimeoutNs);
+        minicomm::channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, kTimeoutNs);
       }
       push_round_payload_kernel<<<1, 256, 0, stream>>>(g, ctrl, data, 1);
-      minicomm::channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, 1);
+      minicomm::channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl);
       minicomm::channel_advance_seq_kernel<<<1, 1, 0, stream>>>(g, ctrl);
     } else {
       if (!enable_wait_ack && r == 0) {
         wait_specific_ready_kernel<<<1, 1, 0, stream>>>(g, ctrl, 2ULL, kTimeoutNs);
       } else {
-        minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, 1, kTimeoutNs);
+        minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, kTimeoutNs);
       }
       slow_consume_and_verify_kernel<<<1, 256, 0, stream>>>(
           g, ctrl, data, 1, (enable_wait_ack && r == 0) ? kSlowDelayNs : 0, d_errors);
-      minicomm::channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, 1);
+      minicomm::channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl);
       minicomm::channel_advance_seq_kernel<<<1, 1, 0, stream>>>(g, ctrl);
     }
   }
@@ -158,13 +158,13 @@ void run_rank(int rank, const std::string& uds_path) {
   if (!res.is_frozen() || !minicomm::is_runtime_frozen()) std::exit(6);
 
   for (int r = 0; r < kRounds; ++r) {
-    minicomm::channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, 2, kTimeoutNs);
+    minicomm::channel_wait_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, kTimeoutNs);
     push_round_payload_kernel<<<1, 256, 0, stream>>>(g, ctrl, data, 2);
-    minicomm::channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, 2);
-    minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, 2, kTimeoutNs);
+    minicomm::channel_publish_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl);
+    minicomm::channel_wait_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, kTimeoutNs);
     slow_consume_and_verify_kernel<<<1, 256, 0, stream>>>(
         g, ctrl, data, 2, (rank == 1) ? kReaderDelayNs : 0, d_errors);
-    minicomm::channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, 2);
+    minicomm::channel_send_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl);
     minicomm::channel_advance_seq_kernel<<<1, 1, 0, stream>>>(g, ctrl);
   }
   const cudaError_t launch_err = cudaGetLastError();

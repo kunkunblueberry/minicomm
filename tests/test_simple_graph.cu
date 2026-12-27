@@ -87,8 +87,7 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
   }
 
   // 1. Verify 0-byte sync exchange before Graph capture (increments gpu_seq by 1).
-  minicomm::launch_simple_exchange(g, ctrl, data, kPeerBytes, 2, d_src, d_dst, 0, stream,
-                                   kTimeoutNs);
+  minicomm::launch_simple_exchange(g, ctrl, data, kPeerBytes, d_src, d_dst, 0, stream, kTimeoutNs);
   if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
     std::exit(3);
   }
@@ -98,7 +97,7 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
   cudaGraphExec_t graph_exec = nullptr;
   if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) std::exit(4);
   gen_input_kernel<<<16, 256, 0, stream>>>(g, ctrl, d_src, kPeerWords);
-  minicomm::launch_simple_exchange(g, ctrl, data, kPeerBytes, 2, d_src, d_dst, kPeerBytes, stream,
+  minicomm::launch_simple_exchange(g, ctrl, data, kPeerBytes, d_src, d_dst, kPeerBytes, stream,
                                    kTimeoutNs, 8);
   verify_output_kernel<<<16, 256, 0, stream>>>(g, ctrl, d_dst, kPeerWords, d_errors);
   if (cudaStreamEndCapture(stream, &graph) != cudaSuccess ||
