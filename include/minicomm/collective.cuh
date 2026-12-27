@@ -19,19 +19,15 @@ __global__ inline void collective_clear_ll_kernel(LLPacket* buf, std::size_t num
   ll_clear_packets(buf, num_pkts, blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
 }
 
-// Cold-path LL16 buffer initialization (must run before `res.freeze()`):
-// Validates 16B alignment, capacity, and disjointness from `ctrl` & optional `staging_data`,
-// deterministically zeroes local LL packets, syncs `stream`, and runs `res.barrier()`.
-inline void init_ll_buffer(CommResources& res, const PeerCtrl& ctrl, const PeerMem& ll_mem,
-                           std::size_t ll_slot_stride, int depth, cudaStream_t stream = nullptr,
-                           const PeerMem* staging_data = nullptr) noexcept {
-  const CommGroup g = res.group();
+inline void validate_ll_mem(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& ll_mem,
+                            std::size_t ll_slot_stride, int depth,
+                            const PeerMem* staging_data) noexcept {
   const bool valid_depth = (depth == 1 || depth == 2);
   const std::size_t total_slots =
       static_cast<std::size_t>(depth) * static_cast<std::size_t>(g.world_size);
   if (!valid_group(g) || !valid_depth || ll_slot_stride < sizeof(LLPacket) ||
       (ll_slot_stride & 15u) != 0u || ll_slot_stride > ll_mem.bytes / total_slots) {
-    std::fprintf(stderr, "[minicomm][collective] FATAL init_ll_buffer: invalid args\n");
+    std::fprintf(stderr, "[minicomm][collective] FATAL invalid LL buffer geometry/capacity\n");
     std::fflush(stderr);
     std::abort();
   }
@@ -43,12 +39,24 @@ inline void init_ll_buffer(CommResources& res, const PeerCtrl& ctrl, const PeerM
       const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(staging_data->ptrs[r]);
       const std::uintptr_t d_hi = d_lo + staging_data->bytes;
       if (l_lo < d_hi && d_lo < l_hi) {
-        std::fprintf(stderr, "[minicomm][collective] FATAL init_ll_buffer: overlaps staging\n");
+        std::fprintf(stderr, "[minicomm][collective] FATAL LL buffer overlaps staging data\n");
         std::fflush(stderr);
         std::abort();
       }
     }
   }
+}
+
+// Cold-path LL16 buffer initialization (must run before `res.freeze()`):
+// Validates 16B alignment, capacity, and disjointness from `ctrl` & `staging_data`,
+// deterministically zeroes local LL packets, syncs `stream`, and runs `res.barrier()`.
+inline void init_ll_buffer(CommResources& res, const PeerCtrl& ctrl, const PeerMem& ll_mem,
+                           std::size_t ll_slot_stride, int depth, cudaStream_t stream = nullptr,
+                           const PeerMem* staging_data = nullptr) noexcept {
+  const CommGroup g = res.group();
+  validate_ll_mem(g, ctrl, ll_mem, ll_slot_stride, depth, staging_data);
+  const std::size_t total_slots =
+      static_cast<std::size_t>(depth) * static_cast<std::size_t>(g.world_size);
   const std::size_t total_pkts = (total_slots * ll_slot_stride) / sizeof(LLPacket);
   collective_clear_ll_kernel<<<16, 256, 0, stream>>>(static_cast<LLPacket*>(ll_mem.ptrs[g.rank]),
                                                      total_pkts);
@@ -155,6 +163,9 @@ inline void launch_all_to_all(const CommGroup& g, const PeerCtrl& ctrl, const Pe
       std::fflush(stderr);
       std::abort();
     }
+  }
+  if (ll_mem != nullptr) {
+    validate_ll_mem(g, ctrl, *ll_mem, ll_slot_stride, depth, &data);
   }
   if (ws == 1 || peer_bytes == 0) {
     launch_simple_exchange(g, ctrl, data, slot_peer_stride, depth, local_src, local_dst, peer_bytes,
@@ -298,7 +309,7 @@ inline void launch_all_to_all_direct(const CommGroup& g, const PeerCtrl& ctrl,
     const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ctrl.ptrs[me]);
     const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(local_dst);
     const bool ovl_src = (s_lo < d_lo + total_io && d_lo < s_lo + total_io);
-    const bool ovl_ctrl = (c_lo < d_lo + total_io && d_lo < c_lo + sizeof(ChannelCtrl));
+    const bool ovl_ctrl = (c_lo < d_lo + total_io && d_lo < c_lo + ctrl.bytes);
     if (ovl_src || ovl_ctrl) {
       std::fprintf(stderr,
                    "[minicomm][collective] FATAL launch_all_to_all_direct: dst overlaps src/ctrl\n");

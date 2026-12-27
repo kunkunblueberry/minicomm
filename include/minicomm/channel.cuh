@@ -27,13 +27,12 @@ static_assert(sizeof(ChannelCtrl) == 4224, "ChannelCtrl must be 128 + 2*8*128 + 
 static_assert(std::is_trivially_copyable_v<ChannelCtrl>,
               "ChannelCtrl must be trivially copyable POD");
 
-// Orthogonal synchronization control-block address book (64 B).
+// Orthogonal synchronization control-block address book (72 B).
 struct PeerCtrl {
   ChannelCtrl* ptrs[kMaxRanks];
+  std::size_t bytes;
 };
 
-static_assert(sizeof(PeerCtrl) == kMaxRanks * sizeof(ChannelCtrl*),
-              "PeerCtrl must be a flat pointer table");
 static_assert(std::is_trivially_copyable_v<PeerCtrl>, "PeerCtrl must be trivially copyable POD");
 
 inline bool valid_group(const CommGroup& g) noexcept {
@@ -43,6 +42,7 @@ inline bool valid_group(const CommGroup& g) noexcept {
 inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem) noexcept {
   bool ok = valid_group(g) && ctrl_mem.bytes >= sizeof(ChannelCtrl);
   PeerCtrl pc{};
+  pc.bytes = ctrl_mem.bytes;
   for (int r = 0; ok && r < g.world_size; ++r) {
     if (ctrl_mem.ptrs[r] == nullptr ||
         (reinterpret_cast<std::uintptr_t>(ctrl_mem.ptrs[r]) & (alignof(ChannelCtrl) - 1)) != 0u) {
@@ -62,7 +62,7 @@ inline PeerCtrl make_peer_ctrl(const CommGroup& g, const PeerMem& ctrl_mem) noex
 inline void validate_peer_mem_disjoint_ctrl(const CommGroup& g, const PeerMem& mem,
                                             const PeerCtrl& ctrl, std::size_t min_bytes,
                                             std::size_t align_mask = 0u) noexcept {
-  bool ok = valid_group(g) && mem.bytes >= min_bytes;
+  bool ok = valid_group(g) && ctrl.bytes >= sizeof(ChannelCtrl) && mem.bytes >= min_bytes;
   for (int r = 0; ok && r < g.world_size; ++r) {
     if (mem.ptrs[r] == nullptr || ctrl.ptrs[r] == nullptr ||
         (reinterpret_cast<std::uintptr_t>(mem.ptrs[r]) & align_mask) != 0u) {
@@ -72,7 +72,7 @@ inline void validate_peer_mem_disjoint_ctrl(const CommGroup& g, const PeerMem& m
     const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(mem.ptrs[r]);
     const std::uintptr_t d_hi = d_lo + mem.bytes;
     const std::uintptr_t c_lo = reinterpret_cast<std::uintptr_t>(ctrl.ptrs[r]);
-    const std::uintptr_t c_hi = c_lo + sizeof(ChannelCtrl);
+    const std::uintptr_t c_hi = c_lo + ctrl.bytes;
     if (d_lo < c_hi && c_lo < d_hi) {
       ok = false;
       break;

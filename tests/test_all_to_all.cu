@@ -302,19 +302,58 @@ int run_world(int world_size, bool run_bench) {
   return fails;
 }
 
+int run_ll_guard_death_test(bool test_alias) {
+  const pid_t pid = ::fork();
+  if (pid < 0) return 1;
+  if (pid == 0) {
+    const std::string uds = "/tmp/minicomm_a2a_guard_" +
+                            std::to_string(static_cast<long>(::getpid())) +
+                            (test_alias ? "_alias.sock" : "_depth.sock");
+    minicomm::CommResources res;
+    res.init(minicomm::ResourceConfig{0, 1, 0, uds, 5000});
+    const auto g = res.group();
+    const int data_id = res.alloc_buffer(4096);
+    const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+    const int ll_id = res.alloc_buffer(32);  // Fits depth=1*stride=16, OOB for depth=2*stride=32
+    const auto data = res.buffer_mem(data_id);
+    const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+    const auto ll_mem = test_alias ? data : res.buffer_mem(ll_id);
+    const std::size_t stride = test_alias ? 16u : 32u;
+    minicomm::launch_all_to_all(g, ctrl, data, 1024, /*depth=*/2, nullptr, nullptr, 0, nullptr,
+                                &ll_mem, stride, kTimeoutNs);
+    std::exit(0);
+  }
+  int st = 0;
+  if (::waitpid(pid, &st, 0) < 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT) {
+    std::fprintf(stderr, "[all_to_all] LL guard(%s) death test failed (status=0x%x)\n",
+                 test_alias ? "alias" : "depth_oob", st);
+    return 1;
+  }
+  std::printf("[all_to_all] PASS (LL %s guard SIGABRT)\n", test_alias ? "alias" : "depth_oob");
+  std::fflush(stdout);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   int max_w = 2;
   bool run_bench = true;
+  bool run_abort_tests = true;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--no-bench") == 0) {
       run_bench = false;
+    } else if (std::strcmp(argv[i], "--no-abort-tests") == 0) {
+      run_abort_tests = false;
     } else {
       max_w = std::atoi(argv[i]);
     }
   }
   int fails = 0;
+  if (run_abort_tests) {
+    fails += run_ll_guard_death_test(false);
+    fails += run_ll_guard_death_test(true);
+  }
   fails += run_world(1, false);
   if (max_w >= 2) fails += run_world(2, run_bench);
   if (max_w >= 4) fails += run_world(4, run_bench);
