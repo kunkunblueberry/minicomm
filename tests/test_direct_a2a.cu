@@ -112,7 +112,9 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
     if (c.peer_bytes > 0) {
       fill_src_kernel<<<32, 256, 0, stream>>>(d_src, rank, world_size, c.peer_bytes, c.salt);
     }
-    minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, c.peer_bytes, stream, kTimeoutNs);
+    const int budget = (c.peer_bytes == 524288) ? 24 : 96;
+    minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, c.peer_bytes, stream, kTimeoutNs,
+                                       budget);
     verify_dst_kernel<<<32, 256, 0, stream>>>(d_dst, window, kGuard, rank, world_size, c.peer_bytes,
                                               c.salt, d_errors);
     int h_err = -1;

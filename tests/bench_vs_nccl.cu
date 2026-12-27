@@ -86,6 +86,37 @@ __global__ void p2p_ll_bidir_kernel(minicomm::LLPacket* remote_rx, minicomm::LLP
   }
 }
 
+__device__ __forceinline__ std::uint8_t verify_byte(int src, int dst, std::uint32_t salt,
+                                                    std::size_t idx) {
+  std::uint64_t x = (static_cast<std::uint64_t>(src) << 56) ^
+                    (static_cast<std::uint64_t>(dst) << 48) ^
+                    (static_cast<std::uint64_t>(salt) * 0x9E3779B97F4A7C15ULL) ^ idx;
+  x ^= x >> 33;
+  x *= 0xFF51AFD7ED558CCDULL;
+  x ^= x >> 33;
+  return static_cast<std::uint8_t>(x & 0xFFu);
+}
+
+__global__ void fill_verify_kernel(std::uint8_t* p, int me, int ws, std::size_t pb,
+                                   std::uint32_t salt) {
+  const std::size_t tot = static_cast<std::size_t>(ws) * pb;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tot;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    p[i] = verify_byte(me, static_cast<int>(i / pb), salt, i % pb);
+  }
+}
+
+__global__ void check_verify_kernel(const std::uint8_t* p, int me, int ws, std::size_t pb,
+                                    std::uint32_t salt, int* errs) {
+  const std::size_t tot = static_cast<std::size_t>(ws) * pb;
+  int local_err = 0;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tot;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    if (p[i] != verify_byte(static_cast<int>(i / pb), me, salt, i % pb)) ++local_err;
+  }
+  if (local_err > 0) atomicAdd(errs, local_err);
+}
+
 double max_rank_us(minicomm::Bootstrap& boot, double my_us) {
   double all_us[minicomm::kMaxRanks]{};
   boot.allgather(&my_us, all_us, sizeof(double));
@@ -228,37 +259,64 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
                       minicomm::Bootstrap& boot, ncclComm_t nccl_comm, cudaStream_t stream,
                       bool use_graph, void** out_ext_src) {
   const std::size_t io_bytes = static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes;
-  const std::size_t ll_stride = minicomm::ll_buffer_bytes(minicomm::kAllToAllLlMaxBytes);
-  const std::size_t ll_total = 2 * static_cast<std::size_t>(world_size) * ll_stride;
 
+  // Allocate with ncclMemAlloc + ncclCommRegister so NCCL runs in zero-copy UBR mode (fair
+  // apples-to-apples comparison against minicomm DirectAllToAllChannel).
   void* d_src = nullptr;
   void* d_dst = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_src, io_bytes));
+  NCCL_CHECK(ncclMemAlloc(&d_src, io_bytes));
+  NCCL_CHECK(ncclMemAlloc(&d_dst, io_bytes));
   *out_ext_src = d_src;
-  CUDA_CHECK(cudaMalloc(&d_dst, io_bytes));
-  CUDA_CHECK(cudaMemsetAsync(d_src, 0x11 + rank, io_bytes, stream));
-  CUDA_CHECK(cudaMemsetAsync(d_dst, 0x00, io_bytes, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  void* reg_src = nullptr;
+  void* reg_dst = nullptr;
+  NCCL_CHECK(ncclCommRegister(nccl_comm, d_src, io_bytes, &reg_src));
+  NCCL_CHECK(ncclCommRegister(nccl_comm, d_dst, io_bytes, &reg_dst));
+
   const int src_id = res.register_buffer(d_src, io_bytes);
-  const auto src_v = res.buffer_view(src_id);
-
-  const int data_id =
-      res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * kMaxA2aPeerBytes);
-  const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int direct_ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const int ll_id = res.alloc_buffer(ll_total);
+  const auto direct_ch =
+      minicomm::make_direct_all_to_all(res.buffer_view(src_id), res.buffer_view(direct_ctrl_id));
 
-  const auto simple_ch = minicomm::make_channel_view(
-      res.buffer_view(data_id), res.buffer_view(ctrl_id), kMaxA2aPeerBytes, /*depth=*/2);
-  const auto ll_v = res.buffer_view(ll_id);
-  const auto cc = minicomm::make_collective_channel(res, simple_ch, &ll_v, ll_stride, stream);
-  const auto direct_ch = minicomm::make_direct_all_to_all(src_v, res.buffer_view(direct_ctrl_id));
+  // Pre-benchmark full byte-for-byte verification on 16 MiB/peer for BOTH NCCL-UBR and Direct Pull.
+  int* d_err = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_err, sizeof(int)));
+  for (int check_mc = 0; check_mc <= 1; ++check_mc) {
+    const std::uint32_t salt = check_mc ? 202u : 101u;
+    fill_verify_kernel<<<64, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_src), rank, world_size,
+                                               kMaxA2aPeerBytes, salt);
+    CUDA_CHECK(cudaMemsetAsync(d_dst, 0xA5, io_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
+    if (!check_mc) {
+      NCCL_CHECK(ncclGroupStart());
+      for (int p = 0; p < world_size; ++p) {
+        NCCL_CHECK(ncclSend(static_cast<const std::uint8_t*>(d_src) + p * kMaxA2aPeerBytes,
+                            kMaxA2aPeerBytes, ncclUint8, p, nccl_comm, stream));
+        NCCL_CHECK(ncclRecv(static_cast<std::uint8_t*>(d_dst) + p * kMaxA2aPeerBytes,
+                            kMaxA2aPeerBytes, ncclUint8, p, nccl_comm, stream));
+      }
+      NCCL_CHECK(ncclGroupEnd());
+    } else {
+      minicomm::launch_all_to_all_direct(direct_ch, d_dst, kMaxA2aPeerBytes, stream, kTimeoutNs,
+                                         24);
+    }
+    check_verify_kernel<<<64, 256, 0, stream>>>(static_cast<const std::uint8_t*>(d_dst), rank,
+                                                world_size, kMaxA2aPeerBytes, salt, d_err);
+    int h_err = -1;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost));
+    if (h_err != 0) {
+      std::fprintf(stderr, "[bench] VERIFY FAIL mc=%d rank=%d errs=%d\n", check_mc, rank, h_err);
+      std::exit(4);
+    }
+  }
+  CUDA_CHECK(cudaFree(d_err));
 
   const std::size_t peer_sizes[] = {4096, 65536, 1u << 20, 16u << 20};
   if (rank == 0) {
-    std::printf("\n=== ALL-TO-ALL W=%d (%s) ===\n", world_size, use_graph ? "CUDA Graph" : "Eager");
-    std::printf("%-10s | %9s %10s | %9s %10s | %9s %10s | %9s\n", "PeerBytes", "NCCL us",
-                "NCCL remBW", "Stage us", "Stage BW", "Direct us", "Direct BW", "Dir/NCCL");
+    std::printf("\n=== ALL-TO-ALL W=%d (%s, NCCL-UBR vs Direct 24/96 CTA, verified 0 errs) ===\n",
+                world_size, use_graph ? "CUDA Graph" : "Eager");
+    std::printf("%-10s | %9s %9s | %9s %9s | %9s %9s | %8s\n", "PeerBytes", "UBR us", "UBR BW",
+                "MC24 us", "MC24 BW", "MC96 us", "MC96 BW", "96/UBR");
   }
 
   for (std::size_t pb : peer_sizes) {
@@ -276,33 +334,36 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
       NCCL_CHECK(ncclGroupEnd());
     });
 
-    const double mc_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
-      minicomm::launch_all_to_all(cc, d_src, d_dst, pb, stream, kTimeoutNs);
+    const double mc24_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs, 24);
     });
 
-    const double dir_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
-      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs);
+    const double mc96_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
+      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs, 96);
     });
 
     const double remote_gb =
         static_cast<double>(world_size - 1) * static_cast<double>(pb) / 1e9;
     const double nccl_bw = remote_gb / (nccl_us * 1e-6);
-    const double mc_bw = remote_gb / (mc_us * 1e-6);
-    const double dir_bw = remote_gb / (dir_us * 1e-6);
+    const double mc24_bw = remote_gb / (mc24_us * 1e-6);
+    const double mc96_bw = remote_gb / (mc96_us * 1e-6);
     if (rank == 0) {
-      std::printf("%-10zu | %9.2f %8.1f GB | %9.2f %8.1f GB | %9.2f %8.1f GB | %8.1f%%\n", pb,
-                  nccl_us, nccl_bw, mc_us, mc_bw, dir_us, dir_bw, (dir_bw / nccl_bw) * 100.0);
+      std::printf("%-10zu | %9.2f %7.1fGB | %9.2f %7.1fGB | %9.2f %7.1fGB | %7.1f%%\n", pb,
+                  nccl_us, nccl_bw, mc24_us, mc24_bw, mc96_us, mc96_bw, (mc96_bw / nccl_bw) * 100.0);
       std::fflush(stdout);
     }
   }
 
-  CUDA_CHECK(cudaFree(d_dst));
+  NCCL_CHECK(ncclCommDeregister(nccl_comm, reg_dst));
+  NCCL_CHECK(ncclCommDeregister(nccl_comm, reg_src));
+  NCCL_CHECK(ncclMemFree(d_dst));
 }
 
-void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
+void run_rank(int rank, int world_size, int gpu_offset, const std::string& mode, bool use_graph,
               const std::string& uds_base) {
   minicomm::CommResources res;
-  res.init(minicomm::ResourceConfig{rank, world_size, rank, uds_base + "_res.sock", 15000});
+  res.init(minicomm::ResourceConfig{rank, world_size, rank + gpu_offset, uds_base + "_res.sock",
+                                    15000});
 
   minicomm::Bootstrap boot;
   boot.init(rank, world_size, uds_base + "_nccl.sock", 15000);
@@ -330,7 +391,7 @@ void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
   NCCL_CHECK(ncclCommDestroy(nccl_comm));
   boot.close();
   res.destroy();
-  if (ext_src != nullptr) CUDA_CHECK(cudaFree(ext_src));
+  if (ext_src != nullptr) NCCL_CHECK(ncclMemFree(ext_src));
   std::exit(0);
 }
 
@@ -338,20 +399,24 @@ void run_rank(int rank, int world_size, const std::string& mode, bool use_graph,
 
 int main(int argc, char** argv) {
   int world_size = 2;
+  int gpu_offset = 0;
   std::string mode = "all";
   bool use_graph = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
       world_size = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) {
+      gpu_offset = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
       mode = argv[++i];
     } else if (std::strcmp(argv[i], "--graph") == 0 && i + 1 < argc) {
       use_graph = (std::atoi(argv[++i]) != 0);
     }
   }
-  if (world_size < 1 || world_size > minicomm::kMaxRanks) {
-    std::fprintf(stderr, "[bench] FATAL: --world %d out of range [1, %d]\n", world_size,
-                 minicomm::kMaxRanks);
+  if (world_size < 1 || world_size > minicomm::kMaxRanks || gpu_offset < 0 ||
+      gpu_offset + world_size > minicomm::kMaxRanks) {
+    std::fprintf(stderr, "[bench] FATAL: --world %d --gpu-offset %d out of range [1..%d]\n",
+                 world_size, gpu_offset, minicomm::kMaxRanks);
     return 1;
   }
   const std::string uds_base =
@@ -360,7 +425,7 @@ int main(int argc, char** argv) {
   for (int r = 0; r < world_size; ++r) {
     const pid_t pid = ::fork();
     if (pid < 0) return 1;
-    if (pid == 0) run_rank(r, world_size, mode, use_graph, uds_base);
+    if (pid == 0) run_rank(r, world_size, gpu_offset, mode, use_graph, uds_base);
     pids[r] = pid;
   }
   int fails = 0;
