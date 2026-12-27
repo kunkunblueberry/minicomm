@@ -43,22 +43,29 @@ constexpr std::size_t kMaxBytes = 64u * 1024u * 1024u;  // 64 MiB
     }                                                                                  \
   } while (0)
 
+__host__ __device__ __forceinline__ float bench_elem_val(int rank, std::size_t idx) {
+  return 0.25f * static_cast<float>(rank + 1) + 0.0625f * static_cast<float>(idx % 13u);
+}
+
 __global__ void fill_bf16_kernel(__nv_bfloat16* dst, std::size_t n, int rank) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  const float val = 0.25f * static_cast<float>(rank + 1);
-  const __nv_bfloat16 b = __float2bfloat16_rn(val);
-  for (std::size_t i = tid; i < n; i += stride) dst[i] = b;
+  for (std::size_t i = tid; i < n; i += stride) {
+    dst[i] = __float2bfloat16_rn(bench_elem_val(rank, i));
+  }
 }
 
-__global__ void verify_bf16_const_kernel(const __nv_bfloat16* dst, std::size_t n, float expected,
-                                         int* errors) {
+__global__ void verify_bf16_sum_kernel(const __nv_bfloat16* dst, std::size_t n,
+                                       std::size_t global_off, int ws, int* errors) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const float rank_sum = 0.25f * static_cast<float>(ws * (ws + 1) / 2);
   int bad = 0;
   for (std::size_t i = tid; i < n; i += stride) {
+    const float exp = rank_sum + static_cast<float>(ws) * 0.0625f *
+                                     static_cast<float>((global_off + i) % 13u);
     const float v = __bfloat162float(dst[i]);
-    if (!(fabsf(v - expected) <= 1e-2f)) ++bad;
+    if (!(fabsf(v - exp) <= 1e-2f)) ++bad;
   }
   if (bad > 0) atomicAdd(errors, bad);
 }
@@ -71,7 +78,8 @@ __global__ void verify_ag_bf16_kernel(const __nv_bfloat16* dst, std::size_t elem
   int bad = 0;
   for (std::size_t i = tid; i < total; i += stride) {
     const int r = static_cast<int>(i / elems_per_rank);
-    const float exp = 0.25f * static_cast<float>(r + 1);
+    const std::size_t local_i = i % elems_per_rank;
+    const float exp = bench_elem_val(r, local_i);
     const float v = __bfloat162float(dst[i]);
     if (!(fabsf(v - exp) <= 1e-2f)) ++bad;
   }
@@ -166,10 +174,25 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
   const auto mc_src = res.buffer_mem(src_id);
   const auto mc_dst = res.buffer_mem(dst_id);
 
-  const float sum_expected = 0.25f * static_cast<float>(world_size * (world_size + 1) / 2);
   const std::size_t sizes[] = {
       4u << 10, 16u << 10, 64u << 10, 256u << 10,
       1u << 20, 4u << 20,  16u << 20, 64u << 20,
+  };
+
+  auto check_sum = [&](const char* tag, void* out_buf, std::size_t n, std::size_t off, auto run) {
+    CUDA_OK(cudaMemsetAsync(out_buf, 0xA5, n * 2u, stream));
+    CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
+    run();
+    verify_bf16_sum_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(out_buf), n,
+                                                   off, world_size, d_err);
+    int h_err = 0;
+    CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_OK(cudaStreamSynchronize(stream));
+    if (h_err != 0) {
+      std::fprintf(stderr, "[bench_ar] rank %d %s verify FAILED (%d errs) n=%zu\n", rank, tag,
+                   h_err, n);
+      std::exit(4);
+    }
   };
 
   if (rank == 0) {
@@ -184,35 +207,24 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
     const int warmup = (bytes >= (16u << 20)) ? 5 : 15;
     const int iters = (bytes >= (16u << 20)) ? 20 : 100;
 
-    // Pre-benchmark exact verification for MC-auto & NCCL-reg on every size!
+    // Pre-benchmark exact verification for ALL 5 timed AllReduce variants on every size!
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(reg_src), elems, rank);
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(def_src), elems, rank);
-    CUDA_OK(cudaMemsetAsync(reg_dst, 0xA5, bytes, stream));
-    CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
-    minicomm::launch_allreduce_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
-    verify_bf16_const_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(reg_dst),
-                                                     elems, sum_expected, d_err);
-    int h_err = 0;
-    CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_OK(cudaStreamSynchronize(stream));
-    if (h_err != 0) {
-      std::fprintf(stderr, "[bench_ar] rank %d MC-auto verify FAILED (%d errs) bytes=%zu\n", rank,
-                   h_err, bytes);
-      std::exit(4);
-    }
-
-    CUDA_OK(cudaMemsetAsync(reg_dst, 0xA5, bytes, stream));
-    CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
-    NCCL_OK(ncclAllReduce(reg_src, reg_dst, elems, ncclBfloat16, ncclSum, comm, stream));
-    verify_bf16_const_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(reg_dst),
-                                                     elems, sum_expected, d_err);
-    CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_OK(cudaStreamSynchronize(stream));
-    if (h_err != 0) {
-      std::fprintf(stderr, "[bench_ar] rank %d NCCL-reg verify FAILED (%d errs) bytes=%zu\n", rank,
-                   h_err, bytes);
-      std::exit(5);
-    }
+    check_sum("NCCL-def", def_dst, elems, 0, [&]() {
+      NCCL_OK(ncclAllReduce(def_src, def_dst, elems, ncclBfloat16, ncclSum, comm, stream));
+    });
+    check_sum("NCCL-reg", reg_dst, elems, 0, [&]() {
+      NCCL_OK(ncclAllReduce(reg_src, reg_dst, elems, ncclBfloat16, ncclSum, comm, stream));
+    });
+    check_sum("MC-1shot", reg_dst, elems, 0, [&]() {
+      minicomm::launch_allreduce_1shot_bf16(g, ctrl, mc_src, reg_dst, elems, stream, 0, kTimeoutNs);
+    });
+    check_sum("MC-2step", reg_dst, elems, 0, [&]() {
+      minicomm::launch_allreduce_2step_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
+    });
+    check_sum("MC-auto", reg_dst, elems, 0, [&]() {
+      minicomm::launch_allreduce_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
+    });
     boot.barrier();
 
     const double us_def = bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
@@ -231,7 +243,7 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
         bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
           minicomm::launch_allreduce_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
         });
-    const double factor = (world_size > 1) ? (2.0 * (world_size - 1) / world_size) : 1.0;
+    const double factor = 2.0 * static_cast<double>(world_size - 1) / static_cast<double>(world_size);
     const double busbw = (static_cast<double>(bytes) / 1e9) * factor / (us_auto * 1e-6);
 
     if (rank == 0) {
@@ -244,15 +256,16 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
     }
   }
 
-  // Standalone ReduceScatter & AllGather benchmark (1 MiB & 16 MiB total, BF16) with verification.
+  // Standalone ReduceScatter & AllGather benchmark (1/16/64 MiB total, BF16) with full verification.
   if (rank == 0) {
     std::printf("\n=== BF16 ReduceScatter & AllGather W=%d (%s) ===\n", world_size,
                 use_graph ? "CUDA Graph" : "Eager");
-    std::printf("%-14s | %10s | %10s | %10s | %10s\n", "Op / Total", "NCCL-reg", "MC", "NCCL-busBW",
-                "MC-busBW");
+    std::printf("%-14s | %10s | %10s | %10s | %10s | %10s\n", "Op / Total", "NCCL-def", "NCCL-reg",
+                "MC", "NCCL-busBW", "MC-busBW");
   }
   const std::size_t rsag_sizes[] = {1u << 20, 16u << 20, 64u << 20};
-  const double rsag_factor = (world_size > 1) ? (static_cast<double>(world_size - 1) / world_size) : 1.0;
+  const double rsag_factor =
+      static_cast<double>(world_size - 1) / static_cast<double>(world_size);
   for (std::size_t bytes : rsag_sizes) {
     const std::size_t recv_elems = (bytes / 2u) / static_cast<std::size_t>(world_size);
     const std::size_t send_bytes = recv_elems * 2u;
@@ -260,22 +273,30 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
     const int warmup = (bytes >= (16u << 20)) ? 5 : 15;
     const int iters = (bytes >= (16u << 20)) ? 20 : 100;
 
-    // Verify ReduceScatter
+    // Verify ALL 3 ReduceScatter variants (index-dependent input catches wrong-slice bugs!)
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(reg_src),
                                              recv_elems * world_size, rank);
-    CUDA_OK(cudaMemsetAsync(reg_dst, 0xA5, send_bytes, stream));
-    CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
-    minicomm::launch_reduce_scatter_bf16(g, ctrl, mc_src, reg_dst, recv_elems, stream, 0,
-                                         kTimeoutNs);
-    verify_bf16_const_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(reg_dst),
-                                                     recv_elems, sum_expected, d_err);
-    int h_err = 0;
-    CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_OK(cudaStreamSynchronize(stream));
-    if (h_err != 0) std::exit(6);
+    fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(def_src),
+                                             recv_elems * world_size, rank);
+    const std::size_t rs_off = static_cast<std::size_t>(rank) * recv_elems;
+    check_sum("RS-def", def_dst, recv_elems, rs_off, [&]() {
+      NCCL_OK(ncclReduceScatter(def_src, def_dst, recv_elems, ncclBfloat16, ncclSum, comm, stream));
+    });
+    check_sum("RS-reg", reg_dst, recv_elems, rs_off, [&]() {
+      NCCL_OK(ncclReduceScatter(reg_src, reg_dst, recv_elems, ncclBfloat16, ncclSum, comm, stream));
+    });
+    check_sum("RS-MC", reg_dst, recv_elems, rs_off, [&]() {
+      minicomm::launch_reduce_scatter_bf16(g, ctrl, mc_src, reg_dst, recv_elems, stream, 0,
+                                           kTimeoutNs);
+    });
     boot.barrier();
 
-    const double rs_nccl =
+    const double rs_def =
+        bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
+          NCCL_OK(ncclReduceScatter(def_src, def_dst, recv_elems, ncclBfloat16, ncclSum, comm,
+                                    stream));
+        });
+    const double rs_reg =
         bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
           NCCL_OK(ncclReduceScatter(reg_src, reg_dst, recv_elems, ncclBfloat16, ncclSum, comm,
                                     stream));
@@ -286,19 +307,39 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
                                                kTimeoutNs);
         });
 
-    // Verify AllGather
+    // Verify ALL 3 AllGather variants
+    auto check_ag = [&](const char* tag, void* out_buf, auto run) {
+      CUDA_OK(cudaMemsetAsync(out_buf, 0xA5, total_bytes, stream));
+      CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
+      run();
+      verify_ag_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(out_buf),
+                                                    recv_elems, world_size, d_err);
+      int h_err = 0;
+      CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
+      CUDA_OK(cudaStreamSynchronize(stream));
+      if (h_err != 0) {
+        std::fprintf(stderr, "[bench_ar] rank %d %s verify FAILED (%d errs)\n", rank, tag, h_err);
+        std::exit(7);
+      }
+    };
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(reg_src), recv_elems, rank);
-    CUDA_OK(cudaMemsetAsync(reg_dst, 0xA5, total_bytes, stream));
-    CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
-    minicomm::launch_all_gather(g, ctrl, mc_src, reg_dst, send_bytes, stream, 0, kTimeoutNs);
-    verify_ag_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(reg_dst),
-                                                  recv_elems, world_size, d_err);
-    CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_OK(cudaStreamSynchronize(stream));
-    if (h_err != 0) std::exit(7);
+    fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(def_src), recv_elems, rank);
+    check_ag("AG-def", def_dst, [&]() {
+      NCCL_OK(ncclAllGather(def_src, def_dst, recv_elems, ncclBfloat16, comm, stream));
+    });
+    check_ag("AG-reg", reg_dst, [&]() {
+      NCCL_OK(ncclAllGather(reg_src, reg_dst, recv_elems, ncclBfloat16, comm, stream));
+    });
+    check_ag("AG-MC", reg_dst, [&]() {
+      minicomm::launch_all_gather(g, ctrl, mc_src, reg_dst, send_bytes, stream, 0, kTimeoutNs);
+    });
     boot.barrier();
 
-    const double ag_nccl =
+    const double ag_def =
+        bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
+          NCCL_OK(ncclAllGather(def_src, def_dst, recv_elems, ncclBfloat16, comm, stream));
+        });
+    const double ag_reg =
         bench_us(boot, stream, rank, world_size, use_graph, warmup, iters, [&]() {
           NCCL_OK(ncclAllGather(reg_src, reg_dst, recv_elems, ncclBfloat16, comm, stream));
         });
@@ -309,10 +350,10 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
 
     if (rank == 0) {
       const double gb = static_cast<double>(total_bytes) / 1e9 * rsag_factor;
-      std::printf("RS %2zu MiB      | %7.1f us | %7.1f us | %6.1f GB/s | %6.1f GB/s\n", bytes >> 20,
-                  rs_nccl, rs_mc, gb / (rs_nccl * 1e-6), gb / (rs_mc * 1e-6));
-      std::printf("AG %2zu MiB      | %7.1f us | %7.1f us | %6.1f GB/s | %6.1f GB/s\n", bytes >> 20,
-                  ag_nccl, ag_mc, gb / (ag_nccl * 1e-6), gb / (ag_mc * 1e-6));
+      std::printf("RS %2zu MiB      | %7.1f us | %7.1f us | %7.1f us | %6.1f GB/s | %6.1f GB/s\n",
+                  bytes >> 20, rs_def, rs_reg, rs_mc, gb / (rs_reg * 1e-6), gb / (rs_mc * 1e-6));
+      std::printf("AG %2zu MiB      | %7.1f us | %7.1f us | %7.1f us | %6.1f GB/s | %6.1f GB/s\n",
+                  bytes >> 20, ag_def, ag_reg, ag_mc, gb / (ag_reg * 1e-6), gb / (ag_mc * 1e-6));
       std::fflush(stdout);
     }
   }
