@@ -39,9 +39,13 @@ function(minicomm_enforce_cage target)
     VERBATIM)
 endfunction()
 
+set(_minicomm_lib_artifact
+  "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}minicomm${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
 add_custom_target(minicomm_struct_cage ALL
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/check_structs.py"
           --include-dir "${CMAKE_SOURCE_DIR}/include/minicomm"
+          --artifact "${_minicomm_lib_artifact}"
   COMMENT "[iron-cage] Checking orthogonal POD struct invariants"
   VERBATIM)
 

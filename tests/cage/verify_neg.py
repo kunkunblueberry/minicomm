@@ -89,23 +89,33 @@ STRUCT_NEG_CASES = [
         "unauthorized-struct",
     ),
     (
-        "neg_comment_and_digit_sep.cuh",
-        "namespace minicomm { constexpr int kN = 1'000; struct/**/Sneaky final { int x; }; }\n",
+        "neg_comment_digit_attr.cuh",
+        "namespace minicomm { constexpr int kN = 1'000; struct/**/[[nodiscard]] Sneaky final { int x; }; }\n",
         "unauthorized-struct",
     ),
     (
-        "neg_scoped_bufferslot.cuh",
-        "namespace minicomm { struct BufferSlot { int x; }; }\n",
+        "resources.hpp",
+        "namespace aux { struct BufferSlot : PeerMem { PeerCtrl c; }; }\n",
         "unauthorized-struct",
     ),
     (
-        "neg_dup_topology.cuh",
-        "namespace minicomm { struct MoEShape { int rank{}; int world_size; int max_tokens; }; }\n",
+        "neg_dup_rank_brace.cuh",
+        "namespace minicomm { struct MoEShape { int rank{}; int max_tokens; }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_dup_rank_paren_init.cuh",
+        "namespace minicomm { struct MoEShape { int rank = int(0); }; }\n",
+        "duplicate-topology-field",
+    ),
+    (
+        "neg_dup_world_size_multi.cuh",
+        "namespace minicomm { struct MoEShape { int x = 0, world_size = 1; }; }\n",
         "duplicate-topology-field",
     ),
     (
         "neg_nested_bag.cuh",
-        "namespace minicomm { struct MoERoutePlan { void f() {} PeerMem data; }; }\n",
+        "namespace minicomm { struct MoERoutePlan { void f() {} alignas(16) PeerMem data; }; }\n",
         "nested-pod-bag",
     ),
     (

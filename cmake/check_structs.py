@@ -5,8 +5,9 @@ Rules enforced:
   1. unauthorized-struct:      Only whitelisted structs/classes may be defined in include/minicomm/.
   2. duplicate-topology-field: Only CommGroup/ResourceConfig/PeerBufferView may declare
                                `rank` or `world_size` fields.
-  3. nested-pod-bag:           No struct/class (except CommResources::BufferSlot) may embed or
-                               inherit CommGroup/PeerCtrl/PeerMem/MoEShape/PeerBufferView.
+  3. nested-pod-bag:           No struct/class may embed or inherit
+                               CommGroup/PeerCtrl/PeerMem/MoEShape/PeerBufferView
+                               (except CommResources::BufferSlot embedding PeerBufferView).
   4. forbidden-kernel-param:   No __global__ kernel may take PeerBufferView or ResourceConfig.
   5. header-line-limit:        Every header in include/minicomm/ must be <= 500 lines.
 """
@@ -35,14 +36,12 @@ ALLOWED_STRUCTS = {
     "CommResources",
     "ResourceConfig",
     "PeerBufferView",
-    "BufferSlot",  # private inside CommResources (scoped to resources.hpp)
+    "BufferSlot",  # private inside CommResources in resources.hpp only
     "WrapStats",
 }
 
-SCOPED_ALLOWED = {"BufferSlot": "resources.hpp"}
 TOPOLOGY_FIELD_OWNERS = {"CommGroup", "ResourceConfig", "PeerBufferView"}
 NON_NESTABLE_PODS = {"CommGroup", "PeerCtrl", "PeerMem", "MoEShape", "PeerBufferView"}
-NESTING_EXEMPT = {"BufferSlot"}
 FORBIDDEN_KERNEL_PARAMS = {"PeerBufferView", "ResourceConfig"}
 MAX_HEADER_LINES = 500
 
@@ -110,8 +109,6 @@ def extract_member_stmts(body: str):
             depth -= 1
             if depth == 0:
                 chunk = body[stmt_start : idx + 1].strip()
-                # If `{...}` closed an inline method/constructor body (has `(` before `{`),
-                # advance `stmt_start` so a following member declaration isn't glued onto it.
                 head = chunk.split("{", 1)[0]
                 if "(" in head:
                     stmt_start = idx + 1
@@ -138,28 +135,38 @@ def check_header(path: Path, rel_name: str):
 
     # 1-3: Check every struct/class definition (excluding `enum class`).
     type_re = re.compile(
-        r"(?<!\benum\s)\b(struct|class)\s+(?:alignas\s*\([^)]*\)\s+)?"
+        r"(?<!\benum\s)\b(struct|class)\s+"
+        r"(?:(?:alignas\s*\([^)]*\)|\[\[[^\]]*\]\])\s+)*"
         r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\bfinal\b\s*)?(:[^{;]+)?\{"
     )
+    matches = []
+    comm_resources_spans = []
     for m in type_re.finditer(clean):
-        kw = m.group(1)
-        name = m.group(2)
-        bases = m.group(3) or ""
         brace_open = m.end() - 1
         brace_close = find_matching(clean, brace_open, "{", "}")
         if brace_close < 0:
             continue
+        matches.append((m, brace_open, brace_close))
+        if m.group(2) == "CommResources" and rel_name == "resources.hpp":
+            comm_resources_spans.append((brace_open, brace_close))
+
+    for m, brace_open, brace_close in matches:
+        kw = m.group(1)
+        name = m.group(2)
+        bases = m.group(3) or ""
         body = clean[brace_open + 1 : brace_close]
         line_no = clean.count("\n", 0, m.start()) + 1
 
-        allowed_file = SCOPED_ALLOWED.get(name)
-        if name not in ALLOWED_STRUCTS or (allowed_file is not None and rel_name != allowed_file):
+        in_comm_resources = any(lo < m.start() < hi for lo, hi in comm_resources_spans)
+        is_private_buffer_slot = name == "BufferSlot" and rel_name == "resources.hpp" and in_comm_resources
+
+        if name not in ALLOWED_STRUCTS or (name == "BufferSlot" and not is_private_buffer_slot):
             errors.append(
                 f"[check_structs] FORBIDDEN: {rel_name}:{line_no} defines '{kw} {name}' "
                 f"(unauthorized-struct) | use orthogonal CommGroup/PeerCtrl/PeerMem/MoEShape PODs"
             )
 
-        if name not in NESTING_EXEMPT and bases:
+        if bases:
             for pod in sorted(NON_NESTABLE_PODS):
                 if re.search(rf"\b{pod}\b", bases):
                     errors.append(
@@ -167,32 +174,39 @@ def check_header(path: Path, rel_name: str):
                         f"inherits '{pod}' (nested-pod-bag) | pass orthogonal PODs directly"
                     )
 
-        for stmt in extract_member_stmts(body):
-            # Strip access specifiers (`public:`, `private:`, `protected:`) before inspecting.
-            stmt = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", stmt).strip()
-            if not stmt or "(" in stmt:  # skip methods / constructors / static_assert
+        for raw_stmt in extract_member_stmts(body):
+            stmt = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", raw_stmt).strip()
+            stmt = re.sub(r"\balignas\s*\([^)]*\)|\[\[[^\]]*\]\]", " ", stmt).strip()
+            if not stmt:
                 continue
-            if stmt.startswith(("using ", "typedef ", "friend ", "enum ", "struct ", "class ")):
+            if stmt.startswith(("using ", "typedef ", "friend ", "enum ", "struct ", "class ", "static_assert")):
+                continue
+            # Skip methods/constructors: `(` appearing before any initializer `=` or `{`.
+            decl_head = re.split(r"[={]", stmt, 1)[0]
+            if "(" in decl_head:
                 continue
 
-            # Rule 2: forbid duplicated `rank` or `world_size` fields (including `int rank{}`).
+            # Rule 2: forbid duplicated `rank` or `world_size` fields (brace/paren/multi-decl).
             if name not in TOPOLOGY_FIELD_OWNERS:
-                decl_part = re.sub(r"\{[^{}]*\}", "", stmt.split("=")[0]).strip()
-                if re.search(r"\b(?:rank|world_size)\b(?:\s*\[[^\]]*\])?\s*(?:,|$)", decl_part):
+                no_braces = re.sub(r"\{[^{}]*\}", "", stmt)
+                no_inits = re.sub(r"=\s*[^,]+", "", no_braces)
+                if re.search(r"\b(?:rank|world_size)\b(?:\s*\[[^\]]*\])?\s*(?:,|$)", no_inits):
                     errors.append(
                         f"[check_structs] FORBIDDEN: {rel_name}:{line_no} '{kw} {name}' "
-                        f"declares topology field in '{stmt}' (duplicate-topology-field) | "
+                        f"declares topology field in '{raw_stmt}' (duplicate-topology-field) | "
                         f"pass CommGroup instead"
                     )
 
-            # Rule 3: forbid embedding orthogonal PODs inside another struct/class.
-            if name not in NESTING_EXEMPT:
-                for pod in sorted(NON_NESTABLE_PODS):
-                    if re.search(rf"\b{pod}\b", stmt):
-                        errors.append(
-                            f"[check_structs] FORBIDDEN: {rel_name}:{line_no} '{kw} {name}' "
-                            f"embeds '{pod}' (nested-pod-bag) | pass orthogonal PODs directly"
-                        )
+            # Rule 3: forbid embedding orthogonal PODs inside another struct/class
+            # (only CommResources::BufferSlot may embed host-only PeerBufferView).
+            for pod in sorted(NON_NESTABLE_PODS):
+                if is_private_buffer_slot and pod == "PeerBufferView":
+                    continue
+                if re.search(rf"\b{pod}\b", stmt):
+                    errors.append(
+                        f"[check_structs] FORBIDDEN: {rel_name}:{line_no} '{kw} {name}' "
+                        f"embeds '{pod}' (nested-pod-bag) | pass orthogonal PODs directly"
+                    )
 
     # 4: Check every __global__ kernel parameter list (stripping __launch_bounds__ first).
     clean_kern = re.sub(r"\b__launch_bounds__\s*\([^)]*\)", " ", clean)
