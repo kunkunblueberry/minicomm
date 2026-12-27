@@ -69,7 +69,8 @@ inline void validate_peer_mem_disjoint_ctrl(const CommGroup& g, const PeerMem& m
             ctrl.bytes >= sizeof(ChannelCtrl) && mem.bytes >= min_bytes;
   for (int r = 0; ok && r < g.world_size; ++r) {
     if (mem.ptrs[r] == nullptr || ctrl.ptrs[r] == nullptr ||
-        (reinterpret_cast<std::uintptr_t>(mem.ptrs[r]) & align_mask) != 0u) {
+        (reinterpret_cast<std::uintptr_t>(mem.ptrs[r]) & align_mask) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(ctrl.ptrs[r]) & (alignof(ChannelCtrl) - 1)) != 0u) {
       ok = false;
       break;
     }
