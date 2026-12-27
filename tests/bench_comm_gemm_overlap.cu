@@ -101,7 +101,8 @@ __global__ void verify_gemm_kernel(const __nv_bfloat16* c, std::size_t n, float 
   int e = 0;
   for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
        i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-    if (fabsf(__bfloat162float(c[i]) - expected) > 1e-2f) ++e;
+    const float v = __bfloat162float(c[i]);
+    if (!(fabsf(v - expected) <= 1e-2f)) ++e;  // Catches NaN/Inf as well as value mismatch.
   }
   if (e > 0) atomicAdd(errs, e);
 }
@@ -274,9 +275,14 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
 
   const double t_gemm = time_gemm_only();
   const int modes[] = {0, 16, 24, 48, 96};  // 0 = NCCL-reg, >0 = Direct Pull max_ctas
+  for (int idx = 0; idx < 5; ++idx) {
+    const int m = modes[idx];
+    if (m > 0 && m < world_size) continue;
+    verify_overlap(m, 300u + static_cast<std::uint32_t>(idx));
+  }
   if (rank == 0) {
     std::printf(
-        "\n=== Comm(16MiB/peer) + BF16-GEMM(2048^3) Overlap W=%d (verified 0 errs) ===\n",
+        "\n=== Comm(16MiB/peer) + BF16-GEMM(2048^3) Overlap W=%d (all modes verified 0 errs) ===\n",
         world_size);
     std::printf("%-14s | %8s | %8s | %9s | %9s | %9s\n", "Backend(CTAs)", "T_gemm", "T_comm",
                 "T_serial", "T_overlap", "Eff(%)");
@@ -285,7 +291,6 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   for (int idx = 0; idx < 5; ++idx) {
     const int m = modes[idx];
     if (m > 0 && m < world_size) continue;
-    verify_overlap(m, 300u + static_cast<std::uint32_t>(idx));
     const double t_comm = time_comm_only(m);
     const double t_ovl = time_overlap(m);
     const double t_ser = t_gemm + t_comm;
@@ -329,10 +334,19 @@ int main(int argc, char** argv) {
   int world_size = 2;
   int gpu_offset = 0;
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
-      if (!parse_int_strict(argv[++i], &world_size)) return 1;
-    } else if (std::strcmp(argv[i], "--gpu-offset") == 0 && i + 1 < argc) {
-      if (!parse_int_strict(argv[++i], &gpu_offset)) return 1;
+    if (std::strcmp(argv[i], "--world") == 0) {
+      if (i + 1 >= argc || !parse_int_strict(argv[++i], &world_size)) {
+        std::fprintf(stderr, "[overlap] FATAL: invalid or missing --world value\n");
+        return 1;
+      }
+    } else if (std::strcmp(argv[i], "--gpu-offset") == 0) {
+      if (i + 1 >= argc || !parse_int_strict(argv[++i], &gpu_offset)) {
+        std::fprintf(stderr, "[overlap] FATAL: invalid or missing --gpu-offset value\n");
+        return 1;
+      }
+    } else {
+      std::fprintf(stderr, "[overlap] FATAL: unknown argument '%s'\n", argv[i]);
+      return 1;
     }
   }
   if (world_size < 1 || world_size > minicomm::kMaxRanks || gpu_offset < 0 ||
