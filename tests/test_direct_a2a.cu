@@ -83,9 +83,11 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
 
   const int src_id = res.alloc_buffer(src_cap);
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
+  const int ctrl1_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const auto g = res.group();
   const auto src_mem = res.buffer_mem(src_id);
-  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id), 2);
+  const auto ctrl_d1 = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl1_id), 1);
   auto* d_src = static_cast<std::uint8_t*>(src_mem.ptrs[rank]);
 
   struct Case {
@@ -166,6 +168,26 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
     std::fprintf(stderr, "[direct_a2a] W=%d rank=%d Graph FAIL errs=%d\n", world_size, rank, g_err);
     std::exit(6);
   }
+  // Regression for depth=1 on BOTH fused (4096B) and 3-kernel (16384B) Direct Pull paths:
+  // slot 1 must remain 0 after 2 rounds.
+  for (int r2 = 0; r2 < 2; ++r2) {
+    const std::size_t pb = (r2 == 0) ? 4096u : 16384u;
+    minicomm::launch_all_to_all_direct(g, ctrl_d1, src_mem, d_dst + kGuard, pb, stream,
+                                       5000000000ULL, 96);
+  }
+  if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(8);
+  minicomm::ChannelCtrl h_d1{};
+  if (cudaMemcpy(&h_d1, ctrl_d1.ptrs[rank], sizeof(h_d1), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    std::exit(8);
+  }
+  if (h_d1.gpu_seq.value != 2ULL) std::exit(9);
+  for (int p = 0; p < world_size; ++p) {
+    if (p != rank && (h_d1.ready[0][p].value != 2ULL || h_d1.ack[0][p].value != 2ULL ||
+                      h_d1.ready[1][p].value != 0ULL || h_d1.ack[1][p].value != 0ULL)) {
+      std::exit(9);
+    }
+  }
+
   cudaGraphExecDestroy(graph_exec);
   cudaGraphDestroy(graph);
 

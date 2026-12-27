@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
@@ -75,24 +76,22 @@ __device__ __forceinline__ void allreduce_1shot_body(const CommGroup& g, const P
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (int r = 0; r < ws; ++r) {
         const uint4 raw = static_cast<const uint4*>(src.ptrs[r])[idx];
-        const auto* f = reinterpret_cast<const float*>(&raw);
+        float f[4];
+        std::memcpy(f, &raw, sizeof(f));
         acc[0] += f[0];
         acc[1] += f[1];
         acc[2] += f[2];
         acc[3] += f[3];
       }
       uint4 out{};
-      auto* of = reinterpret_cast<float*>(&out);
-      of[0] = acc[0];
-      of[1] = acc[1];
-      of[2] = acc[2];
-      of[3] = acc[3];
+      std::memcpy(&out, acc, sizeof(out));
       dst4[idx] = out;
     } else {
       float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
       for (int r = 0; r < ws; ++r) {
         const uint4 raw = static_cast<const uint4*>(src.ptrs[r])[idx];
-        const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        __nv_bfloat162 b2[4];
+        std::memcpy(b2, &raw, sizeof(b2));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float2 f2 = __bfloat1622float2(b2[j]);
@@ -100,12 +99,13 @@ __device__ __forceinline__ void allreduce_1shot_body(const CommGroup& g, const P
           acc[j * 2 + 1] += f2.y;
         }
       }
-      uint4 out{};
-      auto* ob2 = reinterpret_cast<__nv_bfloat162*>(&out);
+      __nv_bfloat162 ob2[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         ob2[j] = __float22bfloat162_rn(make_float2(acc[j * 2], acc[j * 2 + 1]));
       }
+      uint4 out{};
+      std::memcpy(&out, ob2, sizeof(out));
       dst4[idx] = out;
     }
   }
@@ -175,6 +175,14 @@ inline void launch_allreduce_1shot_impl(const CommGroup& g, const PeerCtrl& ctrl
       std::fprintf(stderr, "[minicomm][allreduce] FATAL IPC address wraparound\n");
       std::fflush(stderr);
       std::abort();
+    }
+    for (int r2 = 0; r2 < g.world_size; ++r2) {
+      const std::uintptr_t c2_lo = reinterpret_cast<std::uintptr_t>(ctrl.ptrs[r2]);
+      if (s_lo < c2_lo + ctrl.bytes && c2_lo < s_lo + src.bytes) {
+        std::fprintf(stderr, "[minicomm][allreduce] FATAL src overlaps peer ctrl\n");
+        std::fflush(stderr);
+        std::abort();
+      }
     }
   }
   if (bytes > 0) {
