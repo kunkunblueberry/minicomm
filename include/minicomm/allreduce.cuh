@@ -14,8 +14,8 @@
 
 namespace minicomm {
 
-inline constexpr std::size_t kAllReduce1ShotFusedMaxBytes = 65536;  // 64 KiB single-CTA fused cap
-inline constexpr std::size_t kAllReduce2StepMinBytes = 262144;      // 256 KiB 1-shot -> 2-step
+inline constexpr std::size_t kAllReduce1ShotFusedMaxBytes = 8192;     // 8 KiB single-CTA fused cap
+inline constexpr std::size_t kAllReduce2StepMinBytes = 1048576;       // 1 MiB 1-shot -> 2-step (W>2)
 
 #if defined(__CUDACC__)
 
@@ -468,7 +468,7 @@ inline void launch_allreduce_auto_impl(const CommGroup& g, const PeerCtrl& c, co
     std::fflush(stderr);
     std::abort();
   }
-  if (g.world_size == 1 || n <= (kAllReduce2StepMinBytes / sizeof(T))) {
+  if (g.world_size <= 2 || n <= (kAllReduce2StepMinBytes / sizeof(T))) {
     validate_src_dst_ipc(g, c, s, d, n * sizeof(T));
     launch_allreduce_1shot_impl<T>(g, c, s, d.ptrs[g.rank], n, st, mc, to);
   } else {

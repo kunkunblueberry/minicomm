@@ -218,10 +218,10 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
     if (std::memcmp(&h_d1_out[i], &exp, sizeof(float)) != 0) std::exit(14);
   }
 
-  // Frozen CUDA Graph using auto-dispatch `launch_allreduce_fp32` (small 1-shot + large 2-step)
+  // Frozen CUDA Graph using auto-dispatch `launch_allreduce_fp32` (small 1-shot + large >1MiB 2-step)
   // into two separate IPC dst buffers so both outputs are verified independently!
   constexpr std::size_t kSmallC = 256;
-  constexpr std::size_t kBigC = 131072;  // 512 KiB (> 256 KiB -> 2-step)
+  constexpr std::size_t kBigC = 393216;  // 1.5 MiB (> 1 MiB -> 2-step on W>2, 1-shot on W<=2)
   const int dst_s_id = res.alloc_buffer(kSmallC * sizeof(float));
   const auto dst_small = res.buffer_mem(dst_s_id);
   std::vector<float> hin(kBigC);
@@ -253,7 +253,7 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
   CUDA_OK(cudaStreamSynchronize(stream));
 
   CUDA_OK(cudaMemcpy(&h_c2_a, ctrl2.ptrs[g.rank], sizeof(h_c2_a), cudaMemcpyDeviceToHost));
-  const std::uint64_t exp_delta = 3ULL * ((g.world_size > 1) ? 3ULL : 2ULL);
+  const std::uint64_t exp_delta = 3ULL * ((g.world_size > 2) ? 3ULL : 2ULL);
   if (h_c2_a.gpu_seq.value != h_c2_b.gpu_seq.value + exp_delta) std::exit(12);
 
   std::vector<float> hsout(kSmallC), hout(kBigC);
@@ -279,7 +279,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   res.init(minicomm::ResourceConfig{rank, world_size, rank + gpu_offset, uds, 15000});
   const minicomm::CommGroup g = res.group();
 
-  constexpr std::size_t kBufBytes = 1024u * 1024u;  // 1 MiB
+  constexpr std::size_t kBufBytes = 2u * 1024u * 1024u;  // 2 MiB
   const int ctrl2_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int ctrl1_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
   const int src_id = res.alloc_buffer(kBufBytes);
