@@ -100,6 +100,14 @@ __device__ __forceinline__ int ctrl_slot_index(std::uint64_t epoch, int depth) {
   return static_cast<int>((epoch - 1ULL) % static_cast<std::uint64_t>(depth));
 }
 
+__host__ __device__ __forceinline__ std::size_t ring_slot_stride(std::size_t buf_bytes,
+                                                                 int world_size, int depth,
+                                                                 std::size_t align_mask = 0u) {
+  const std::size_t total_slots =
+      static_cast<std::size_t>(depth) * static_cast<std::size_t>(world_size);
+  return (buf_bytes / total_slots) & ~align_mask;
+}
+
 __device__ __forceinline__ std::uint8_t* ring_slot_ptr(const PeerMem& data, int world_size,
                                                        std::size_t slot_peer_stride,
                                                        int target_rank, int slot, int src_rank) {
@@ -205,16 +213,21 @@ __global__ inline void channel_consume_all_kernel(CommGroup g, PeerCtrl ctrl, Pe
 }
 
 // Stream-ordered, CUDA Graph-capturable Simple all-to-all exchange using GPU-resident `gpu_seq`.
+// Slot stride is derived deterministically from `data.bytes / (ctrl.depth * g.world_size)` so
+// callers cannot change stride mid-flight across rounds and alias unread slots.
 inline void launch_simple_exchange(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& data,
-                                   std::size_t slot_peer_stride, const void* local_src,
-                                   void* local_dst, std::size_t peer_bytes, cudaStream_t stream,
-                                   std::uint64_t timeout_ns = 5000000000ULL,
+                                   const void* local_src, void* local_dst, std::size_t peer_bytes,
+                                   cudaStream_t stream, std::uint64_t timeout_ns = 5000000000ULL,
                                    int ctas_per_peer = 8) {
   const bool valid_depth = (ctrl.depth == 1 || ctrl.depth == 2);
-  if (!valid_group(g) || !valid_depth || slot_peer_stride == 0 || peer_bytes > slot_peer_stride ||
-      ctas_per_peer <= 0 || ctas_per_peer > 65535 ||
-      slot_peer_stride > data.bytes / (static_cast<std::size_t>(ctrl.depth) * g.world_size)) {
+  if (!valid_group(g) || !valid_depth || ctas_per_peer <= 0 || ctas_per_peer > 65535) {
     std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: invalid args\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  const std::size_t slot_peer_stride = ring_slot_stride(data.bytes, g.world_size, ctrl.depth);
+  if (slot_peer_stride == 0 || peer_bytes > slot_peer_stride) {
+    std::fprintf(stderr, "[minicomm][channel] FATAL launch_simple_exchange: peer_bytes OOB\n");
     std::fflush(stderr);
     std::abort();
   }

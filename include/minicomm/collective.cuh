@@ -19,14 +19,19 @@ __global__ inline void collective_clear_ll_kernel(LLPacket* buf, std::size_t num
   ll_clear_packets(buf, num_pkts, blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x);
 }
 
-inline void validate_ll_mem(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& ll_mem,
-                            std::size_t ll_slot_stride, const PeerMem* staging_data) noexcept {
+inline std::size_t validate_ll_mem(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& ll_mem,
+                                   const PeerMem* staging_data) noexcept {
   const bool valid_depth = (ctrl.depth == 1 || ctrl.depth == 2);
+  if (!valid_group(g) || !valid_depth) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL invalid group/depth for LL buffer\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  const std::size_t ll_slot_stride = ring_slot_stride(ll_mem.bytes, g.world_size, ctrl.depth, 15u);
   const std::size_t total_slots =
       static_cast<std::size_t>(ctrl.depth) * static_cast<std::size_t>(g.world_size);
-  if (!valid_group(g) || !valid_depth || ll_slot_stride < sizeof(LLPacket) ||
-      (ll_slot_stride & 15u) != 0u || ll_slot_stride > ll_mem.bytes / total_slots) {
-    std::fprintf(stderr, "[minicomm][collective] FATAL invalid LL buffer geometry/capacity\n");
+  if (ll_slot_stride < sizeof(LLPacket)) {
+    std::fprintf(stderr, "[minicomm][collective] FATAL LL buffer too small for 16B packets\n");
     std::fflush(stderr);
     std::abort();
   }
@@ -44,16 +49,17 @@ inline void validate_ll_mem(const CommGroup& g, const PeerCtrl& ctrl, const Peer
       }
     }
   }
+  return ll_slot_stride;
 }
 
 // Cold-path LL16 buffer initialization (must run before `res.freeze()`):
-// Clears the ENTIRE `ll_mem.bytes` (not just a subset) so any in-bounds `ll_slot_stride` sees
-// zeroed packets on round 1, syncs `stream`, and runs `res.barrier()`.
+// Clears the ENTIRE `ll_mem.bytes` (fixed stride derived from `ll_mem.bytes/(depth*W)`),
+// syncs `stream`, and runs `res.barrier()`.
 inline void init_ll_buffer(CommResources& res, const PeerCtrl& ctrl, const PeerMem& ll_mem,
-                           std::size_t ll_slot_stride, cudaStream_t stream = nullptr,
+                           cudaStream_t stream = nullptr,
                            const PeerMem* staging_data = nullptr) noexcept {
   const CommGroup g = res.group();
-  validate_ll_mem(g, ctrl, ll_mem, ll_slot_stride, staging_data);
+  (void)validate_ll_mem(g, ctrl, ll_mem, staging_data);
   const std::size_t total_pkts = ll_mem.bytes / sizeof(LLPacket);
   collective_clear_ll_kernel<<<16, 256, 0, stream>>>(static_cast<LLPacket*>(ll_mem.ptrs[g.rank]),
                                                      total_pkts);
@@ -144,11 +150,10 @@ __global__ inline void all_to_all_ll_kernel(CommGroup g, PeerCtrl ctrl, PeerMem 
   }
 }
 
-// Size-tiered staging AllToAll router (uses LL16 for <=8KiB if `ll_mem != nullptr`, else Simple).
+// Size-tiered staging AllToAll router (fixed slot strides derived from buffer sizes & ctrl.depth).
 inline void launch_all_to_all(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& data,
-                              std::size_t slot_peer_stride, const void* local_src, void* local_dst,
-                              std::size_t peer_bytes, cudaStream_t stream,
-                              const PeerMem* ll_mem = nullptr, std::size_t ll_slot_stride = 0,
+                              const void* local_src, void* local_dst, std::size_t peer_bytes,
+                              cudaStream_t stream, const PeerMem* ll_mem = nullptr,
                               std::uint64_t timeout_ns = 5000000000ULL) {
   const int ws = g.world_size;
   if (peer_bytes > 0 && local_src != local_dst) {
@@ -161,12 +166,12 @@ inline void launch_all_to_all(const CommGroup& g, const PeerCtrl& ctrl, const Pe
       std::abort();
     }
   }
+  std::size_t ll_slot_stride = 0;
   if (ll_mem != nullptr) {
-    validate_ll_mem(g, ctrl, *ll_mem, ll_slot_stride, &data);
+    ll_slot_stride = validate_ll_mem(g, ctrl, *ll_mem, &data);
   }
   if (ws == 1 || peer_bytes == 0) {
-    launch_simple_exchange(g, ctrl, data, slot_peer_stride, local_src, local_dst, peer_bytes,
-                           stream, timeout_ns, 8);
+    launch_simple_exchange(g, ctrl, data, local_src, local_dst, peer_bytes, stream, timeout_ns, 8);
     return;
   }
   const std::size_t need_ll = ll_buffer_bytes(peer_bytes);
@@ -177,8 +182,8 @@ inline void launch_all_to_all(const CommGroup& g, const PeerCtrl& ctrl, const Pe
     return;
   }
   const int ctas_per_peer = (peer_bytes >= (1u << 20)) ? 16 : 8;
-  launch_simple_exchange(g, ctrl, data, slot_peer_stride, local_src, local_dst, peer_bytes, stream,
-                         timeout_ns, ctas_per_peer);
+  launch_simple_exchange(g, ctrl, data, local_src, local_dst, peer_bytes, stream, timeout_ns,
+                         ctas_per_peer);
 }
 
 // --- Zero-Copy Direct Pull All-to-All (flat orthogonal CommGroup + PeerCtrl + PeerMem) ---
