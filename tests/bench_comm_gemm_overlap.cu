@@ -280,6 +280,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
     if (m > 0 && m < world_size) continue;
     verify_overlap(m, 300u + static_cast<std::uint32_t>(idx));
   }
+  boot.barrier();
   if (rank == 0) {
     std::printf(
         "\n=== Comm(16MiB/peer) + BF16-GEMM(2048^3) Overlap W=%d (all modes verified 0 errs) ===\n",
