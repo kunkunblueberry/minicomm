@@ -115,6 +115,13 @@ if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
   target_compile_options(bench_vs_nccl PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+  add_executable(bench_comm_gemm_overlap tests/bench_comm_gemm_overlap.cu)
+  target_include_directories(bench_comm_gemm_overlap PRIVATE "${NCCL_INCLUDE_DIR}")
+  target_link_libraries(bench_comm_gemm_overlap PRIVATE minicomm "${NCCL_LIBRARY}" CUDA::cublas)
+  target_compile_options(bench_comm_gemm_overlap PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 endif()
 
 set(_cage_cuda_inc_args "")
