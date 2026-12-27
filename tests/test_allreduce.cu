@@ -236,9 +236,9 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
 
   if (rank == 0) {
     std::printf(
-        "[allreduce] PASS (W=%d, FP32+BF16 10 counts + slow-rank + max_ctas=1/2 + depth=1 + "
+        "[allreduce] PASS (W=%d, FP32+BF16 %zu counts + slow-rank + max_ctas=1/2 + depth=1 + "
         "4x frozen mixed-empty Graph, wrap +0)\n",
-        world_size);
+        world_size, sizeof(counts) / sizeof(counts[0]));
     std::fflush(stdout);
   }
   std::exit(0);

@@ -43,27 +43,35 @@ constexpr std::size_t kMaxBytes = 64u * 1024u * 1024u;  // 64 MiB
     }                                                                                  \
   } while (0)
 
-__host__ __device__ __forceinline__ float bench_elem_val(int rank, std::size_t idx) {
-  return 0.25f * static_cast<float>(rank + 1) + 0.0625f * static_cast<float>(idx % 13u);
+__host__ __device__ __forceinline__ float bench_elem_val(int rank, std::size_t idx,
+                                                         std::size_t slice_len = 0) {
+  const std::size_t slice_id = (slice_len > 0) ? (idx / slice_len) : 0u;
+  return 0.25f * static_cast<float>(rank + 1) + 0.0625f * static_cast<float>(idx % 13u) +
+         0.125f * static_cast<float>(slice_id);
 }
 
-__global__ void fill_bf16_kernel(__nv_bfloat16* dst, std::size_t n, int rank) {
+__global__ void fill_bf16_kernel(__nv_bfloat16* dst, std::size_t n, int rank,
+                                 std::size_t slice_len = 0) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   for (std::size_t i = tid; i < n; i += stride) {
-    dst[i] = __float2bfloat16_rn(bench_elem_val(rank, i));
+    dst[i] = __float2bfloat16_rn(bench_elem_val(rank, i, slice_len));
   }
 }
 
 __global__ void verify_bf16_sum_kernel(const __nv_bfloat16* dst, std::size_t n,
-                                       std::size_t global_off, int ws, int* errors) {
+                                       std::size_t global_off, int ws, int* errors,
+                                       std::size_t slice_len = 0) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   const float rank_sum = 0.25f * static_cast<float>(ws * (ws + 1) / 2);
   int bad = 0;
   for (std::size_t i = tid; i < n; i += stride) {
-    const float exp = rank_sum + static_cast<float>(ws) * 0.0625f *
-                                     static_cast<float>((global_off + i) % 13u);
+    const std::size_t gidx = global_off + i;
+    const std::size_t slice_id = (slice_len > 0) ? (gidx / slice_len) : 0u;
+    const float exp = rank_sum + static_cast<float>(ws) *
+                                     (0.0625f * static_cast<float>(gidx % 13u) +
+                                      0.125f * static_cast<float>(slice_id));
     const float v = __bfloat162float(dst[i]);
     if (!(fabsf(v - exp) <= 1e-2f)) ++bad;
   }
@@ -179,12 +187,13 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
       1u << 20, 4u << 20,  16u << 20, 64u << 20,
   };
 
-  auto check_sum = [&](const char* tag, void* out_buf, std::size_t n, std::size_t off, auto run) {
+  auto check_sum = [&](const char* tag, void* out_buf, std::size_t n, std::size_t off,
+                       std::size_t slice_len, auto run) {
     CUDA_OK(cudaMemsetAsync(out_buf, 0xA5, n * 2u, stream));
     CUDA_OK(cudaMemsetAsync(d_err, 0, sizeof(int), stream));
     run();
     verify_bf16_sum_kernel<<<64, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(out_buf), n,
-                                                   off, world_size, d_err);
+                                                   off, world_size, d_err, slice_len);
     int h_err = 0;
     CUDA_OK(cudaMemcpyAsync(&h_err, d_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
     CUDA_OK(cudaStreamSynchronize(stream));
@@ -210,19 +219,19 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
     // Pre-benchmark exact verification for ALL 5 timed AllReduce variants on every size!
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(reg_src), elems, rank);
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(def_src), elems, rank);
-    check_sum("NCCL-def", def_dst, elems, 0, [&]() {
+    check_sum("NCCL-def", def_dst, elems, 0, 0, [&]() {
       NCCL_OK(ncclAllReduce(def_src, def_dst, elems, ncclBfloat16, ncclSum, comm, stream));
     });
-    check_sum("NCCL-reg", reg_dst, elems, 0, [&]() {
+    check_sum("NCCL-reg", reg_dst, elems, 0, 0, [&]() {
       NCCL_OK(ncclAllReduce(reg_src, reg_dst, elems, ncclBfloat16, ncclSum, comm, stream));
     });
-    check_sum("MC-1shot", reg_dst, elems, 0, [&]() {
+    check_sum("MC-1shot", reg_dst, elems, 0, 0, [&]() {
       minicomm::launch_allreduce_1shot_bf16(g, ctrl, mc_src, reg_dst, elems, stream, 0, kTimeoutNs);
     });
-    check_sum("MC-2step", reg_dst, elems, 0, [&]() {
+    check_sum("MC-2step", reg_dst, elems, 0, 0, [&]() {
       minicomm::launch_allreduce_2step_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
     });
-    check_sum("MC-auto", reg_dst, elems, 0, [&]() {
+    check_sum("MC-auto", reg_dst, elems, 0, 0, [&]() {
       minicomm::launch_allreduce_bf16(g, ctrl, mc_src, mc_dst, elems, stream, 0, kTimeoutNs);
     });
     boot.barrier();
@@ -273,19 +282,19 @@ void run_rank(int rank, int world_size, int gpu_offset, bool use_graph, const st
     const int warmup = (bytes >= (16u << 20)) ? 5 : 15;
     const int iters = (bytes >= (16u << 20)) ? 20 : 100;
 
-    // Verify ALL 3 ReduceScatter variants (index-dependent input catches wrong-slice bugs!)
+    // Verify ALL 3 ReduceScatter variants (slice_id-tagged input catches wrong-slice bugs for all W!)
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(reg_src),
-                                             recv_elems * world_size, rank);
+                                             recv_elems * world_size, rank, recv_elems);
     fill_bf16_kernel<<<64, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(def_src),
-                                             recv_elems * world_size, rank);
+                                             recv_elems * world_size, rank, recv_elems);
     const std::size_t rs_off = static_cast<std::size_t>(rank) * recv_elems;
-    check_sum("RS-def", def_dst, recv_elems, rs_off, [&]() {
+    check_sum("RS-def", def_dst, recv_elems, rs_off, recv_elems, [&]() {
       NCCL_OK(ncclReduceScatter(def_src, def_dst, recv_elems, ncclBfloat16, ncclSum, comm, stream));
     });
-    check_sum("RS-reg", reg_dst, recv_elems, rs_off, [&]() {
+    check_sum("RS-reg", reg_dst, recv_elems, rs_off, recv_elems, [&]() {
       NCCL_OK(ncclReduceScatter(reg_src, reg_dst, recv_elems, ncclBfloat16, ncclSum, comm, stream));
     });
-    check_sum("RS-MC", reg_dst, recv_elems, rs_off, [&]() {
+    check_sum("RS-MC", reg_dst, recv_elems, rs_off, recv_elems, [&]() {
       minicomm::launch_reduce_scatter_bf16(g, ctrl, mc_src, reg_dst, recv_elems, stream, 0,
                                            kTimeoutNs);
     });
