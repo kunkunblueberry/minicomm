@@ -198,7 +198,7 @@ __global__ inline void direct_pull_fused_kernel(CommGroup g, PeerCtrl ctrl, Peer
 
   ChannelCtrl* local_ctrl = ctrl.ptrs[me];
   const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
-  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   const int r = static_cast<int>(threadIdx.x);
 
   if (ws > 1 && r < ws && r != me) {
@@ -243,7 +243,7 @@ __global__ inline void direct_pull_ready_kernel(CommGroup g, PeerCtrl ctrl,
   if (r >= g.world_size || r == me) return;
   ChannelCtrl* local_ctrl = ctrl.ptrs[me];
   const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
-  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   signal_sys(&ctrl.ptrs[r]->ready[s][me].value, e);
   wait_sys(&local_ctrl->ready[s][r].value, e, timeout_ns);
 }
@@ -273,7 +273,7 @@ __global__ inline void direct_pull_ack_kernel(CommGroup g, PeerCtrl ctrl,
   const int me = g.rank;
   ChannelCtrl* local_ctrl = ctrl.ptrs[me];
   const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
-  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int s = ctrl_slot_index(e, ctrl.depth);
   const int r = static_cast<int>(threadIdx.x);
   if (g.world_size > 1 && r < g.world_size && r != me) {
     signal_sys(&ctrl.ptrs[r]->ack[s][me].value, e);
