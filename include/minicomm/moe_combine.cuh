@@ -75,16 +75,16 @@ __global__ inline void moe_combine_ready_kernel(MoECombineChannel ch, std::uint6
   }
 }
 
-// Vectorized 16B Direct Pull + fused register FP32 accumulation in fixed rank order (dst=0..W-1).
-// Each thread pulls 8 BF16 elements (1 uint4 = 16B) per dst rank, accumulates in FP32 registers
-// (zero intermediate HBM round-trip), and stores 1 uint4 BF16 result to `local_out[t, d..d+7]`.
-__global__ inline void moe_combine_pull_kernel(MoECombineChannel ch, MoERoutePlan plan,
-                                               const int* __restrict__ d_num_tokens,
-                                               void* __restrict__ local_out) {
+// Shared CTA-level Combine body for a range of tokens `[start_t, num_tokens)` strided by `step_t`.
+__device__ __forceinline__ void moe_combine_tokens_cta(const MoECombineChannel& ch,
+                                                       const MoERoutePlan& plan,
+                                                       const int* __restrict__ d_num_tokens,
+                                                       void* __restrict__ local_out, int start_t,
+                                                       int step_t) {
   const int me = ch.cfg.rank;
   const int ws = ch.cfg.world_size;
   const int max_m = ch.cfg.max_tokens_per_rank;
-  const int h_vecs = ch.cfg.hidden_dim / 8;  // H % 8 == 0 -> each vec is 8 BF16s = 16B (uint4)
+  const int h_vecs = ch.cfg.hidden_dim / 8;
 
   __shared__ int s_num_tokens;
   __shared__ int s_slots[kMaxRanks];
@@ -99,7 +99,7 @@ __global__ inline void moe_combine_pull_kernel(MoECombineChannel ch, MoERoutePla
   auto* __restrict__ out4 = static_cast<uint4*>(local_out);
   const std::size_t me_slot_base = static_cast<std::size_t>(me) * static_cast<std::size_t>(max_m);
 
-  for (int t = static_cast<int>(blockIdx.x); t < num_tokens; t += static_cast<int>(gridDim.x)) {
+  for (int t = start_t; t < num_tokens; t += step_t) {
     if (static_cast<int>(threadIdx.x) < ws) {
       const int sl = plan.token_dst_slot[static_cast<std::size_t>(t) * static_cast<std::size_t>(ws) +
                                          threadIdx.x];
@@ -134,6 +134,48 @@ __global__ inline void moe_combine_pull_kernel(MoECombineChannel ch, MoERoutePla
            static_cast<std::size_t>(v)] = packed;
     }
     __syncthreads();
+  }
+}
+
+__global__ inline void moe_combine_pull_kernel(MoECombineChannel ch, MoERoutePlan plan,
+                                               const int* __restrict__ d_num_tokens,
+                                               void* __restrict__ local_out) {
+  moe_combine_tokens_cta(ch, plan, d_num_tokens, local_out, static_cast<int>(blockIdx.x),
+                         static_cast<int>(gridDim.x));
+}
+
+// Single-CTA fused low-latency Decode Combine (1 kernel launch total for M <= 1).
+__global__ inline void moe_combine_fused_kernel(MoECombineChannel ch, MoERoutePlan plan,
+                                                const int* __restrict__ d_num_tokens,
+                                                void* __restrict__ local_out,
+                                                std::uint64_t timeout_ns) {
+  if (gridDim.x != 1 || gridDim.y != 1 || gridDim.z != 1 || blockDim.y != 1 || blockDim.z != 1 ||
+      static_cast<int>(blockDim.x) < ch.cfg.world_size) {
+    __trap();
+  }
+  const int me = ch.cfg.rank;
+  const int ws = ch.cfg.world_size;
+  auto* local_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[me]);
+  const std::uint64_t e = local_ctrl->gpu_seq.value + 1ULL;
+  const int s = static_cast<int>((e - 1ULL) & 1ULL);
+  const int r = static_cast<int>(threadIdx.x);
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ready[s][me].value, e);
+    wait_sys(&local_ctrl->ready[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+
+  moe_combine_tokens_cta(ch, plan, d_num_tokens, local_out, 0, 1);
+
+  if (ws > 1 && r < ws && r != me) {
+    auto* peer_ctrl = static_cast<ChannelCtrl*>(ch.ctrl.ptrs[r]);
+    signal_sys(&peer_ctrl->ack[s][me].value, e);
+    wait_sys(&local_ctrl->ack[s][r].value, e, timeout_ns);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    local_ctrl->gpu_seq.value = e;
   }
 }
 
@@ -193,6 +235,10 @@ inline void launch_moe_combine(const MoECombineChannel& ch, const MoERoutePlan& 
     }
   }
 
+  if (ch.cfg.max_tokens_per_rank <= kMoEDecodeFusedMaxTokens) {
+    moe_combine_fused_kernel<<<1, 256, 0, stream>>>(ch, plan, d_num_tokens, local_out, timeout_ns);
+    return;
+  }
   const int grid_ctas = (ch.cfg.max_tokens_per_rank < 96) ? ch.cfg.max_tokens_per_rank : 96;
   if (ch.cfg.world_size > 1) {
     moe_combine_ready_kernel<<<1, 32, 0, stream>>>(ch, timeout_ns);
