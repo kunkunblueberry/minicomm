@@ -168,10 +168,10 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
     std::fprintf(stderr, "[direct_a2a] W=%d rank=%d Graph FAIL errs=%d\n", world_size, rank, g_err);
     std::exit(6);
   }
-  // Regression for depth=1 on BOTH fused (4096B) and 3-kernel (16384B) Direct Pull paths:
-  // slot 1 must remain 0 after 2 rounds.
-  for (int r2 = 0; r2 < 2; ++r2) {
-    const std::size_t pb = (r2 == 0) ? 4096u : 16384u;
+  // Regression for depth=1 on BOTH fused (e=1,2) and 3-kernel (e=3,4) Direct Pull paths:
+  // both paths hit an even epoch so slot 1 must remain 0 after 4 rounds.
+  const std::size_t d1_sizes[4] = {4096u, 4096u, 16384u, 16384u};
+  for (std::size_t pb : d1_sizes) {
     minicomm::launch_all_to_all_direct(g, ctrl_d1, src_mem, d_dst + kGuard, pb, stream,
                                        5000000000ULL, 96);
   }
@@ -180,9 +180,9 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
   if (cudaMemcpy(&h_d1, ctrl_d1.ptrs[rank], sizeof(h_d1), cudaMemcpyDeviceToHost) != cudaSuccess) {
     std::exit(8);
   }
-  if (h_d1.gpu_seq.value != 2ULL) std::exit(9);
+  if (h_d1.gpu_seq.value != 4ULL) std::exit(9);
   for (int p = 0; p < world_size; ++p) {
-    if (p != rank && (h_d1.ready[0][p].value != 2ULL || h_d1.ack[0][p].value != 2ULL ||
+    if (p != rank && (h_d1.ready[0][p].value != 4ULL || h_d1.ack[0][p].value != 4ULL ||
                       h_d1.ready[1][p].value != 0ULL || h_d1.ack[1][p].value != 0ULL)) {
       std::exit(9);
     }

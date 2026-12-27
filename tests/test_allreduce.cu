@@ -154,11 +154,11 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   verify_fp32_case(g, ctrl2, src, static_cast<float*>(d_dst), 32768, salt++, 1, false, stream);
   verify_bf16_case(g, ctrl2, src, static_cast<__nv_bfloat16*>(d_dst), 65537, salt++, 2, stream);
 
-  // 3) depth=1 multi-round verification on BOTH fused (1025) and multi-CTA (20000 > 64 KiB):
-  // slot 1 must stay untouched after 4 rounds.
+  // 3) depth=1 multi-round verification on BOTH fused (e=1,2) and multi-CTA (e=3,4):
+  // both paths hit an even epoch so regressing either to `(e-1)&1` writes slot 1 and fails!
+  verify_fp32_case(g, ctrl1, src, static_cast<float*>(d_dst), 1025, salt++, 0, false, stream);
   verify_fp32_case(g, ctrl1, src, static_cast<float*>(d_dst), 1025, salt++, 0, false, stream);
   verify_fp32_case(g, ctrl1, src, static_cast<float*>(d_dst), 20000, salt++, 0, false, stream);
-  verify_fp32_case(g, ctrl1, src, static_cast<float*>(d_dst), 1025, salt++, 0, false, stream);
   verify_fp32_case(g, ctrl1, src, static_cast<float*>(d_dst), 20000, salt++, 0, false, stream);
   minicomm::ChannelCtrl h_c1{};
   CUDA_OK(cudaMemcpy(&h_c1, ctrl1.ptrs[rank], sizeof(h_c1), cudaMemcpyDeviceToHost));
