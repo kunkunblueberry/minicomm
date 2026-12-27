@@ -485,14 +485,22 @@ int main(int argc, char** argv) {
   if (run_bench) {
     fails += run_world(max_w, gpu_offset, true, max_m_override);
   } else {
-    // Cover M=1 (single-CTA fused Decode) AND M=2 (3-kernel boundary+1) + M=16.
+    // Cover M=1 (single-CTA fused), M=2 (3-kernel boundary+1), and M=64 (multi-CTA >48 rows).
     fails += run_world(1, gpu_offset, false, 1);
+    fails += run_world(1, gpu_offset, false, 64);
     if (max_w >= 2) {
       fails += run_world(2, gpu_offset, false, 1);
       fails += run_world(2, gpu_offset, false, 2);
+      fails += run_world(2, gpu_offset, false, 64);
     }
-    if (max_w >= 4) fails += run_world(4, gpu_offset, false, 1);
-    if (max_w >= 8) fails += run_world(8, gpu_offset, false, 1);
+    if (max_w >= 4) {
+      fails += run_world(4, gpu_offset, false, 1);
+      fails += run_world(4, gpu_offset, false, 64);
+    }
+    if (max_w >= 8) {
+      fails += run_world(8, gpu_offset, false, 1);
+      fails += run_world(8, gpu_offset, false, 64);
+    }
   }
   return fails == 0 ? 0 : 1;
 }

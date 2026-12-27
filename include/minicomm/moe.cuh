@@ -380,7 +380,7 @@ __global__ inline void moe_dispatch_ack_kernel(MoEDispatchChannel ch, std::uint6
   }
 }
 
-// Single-CTA fused low-latency Decode Dispatch (1 kernel launch total for M <= 8).
+// Single-CTA fused low-latency Decode Dispatch (1 kernel launch total for M <= 1).
 __global__ inline void moe_dispatch_fused_kernel(MoEDispatchChannel ch, MoERoutePlan plan,
                                                  const int* __restrict__ topk_idx,
                                                  const float* __restrict__ topk_weights,

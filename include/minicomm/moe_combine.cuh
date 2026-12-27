@@ -144,7 +144,7 @@ __global__ inline void moe_combine_pull_kernel(MoECombineChannel ch, MoERoutePla
                          static_cast<int>(gridDim.x));
 }
 
-// Single-CTA fused low-latency Decode Combine (1 kernel launch total for M <= 8).
+// Single-CTA fused low-latency Decode Combine (1 kernel launch total for M <= 1).
 __global__ inline void moe_combine_fused_kernel(MoECombineChannel ch, MoERoutePlan plan,
                                                 const int* __restrict__ d_num_tokens,
                                                 void* __restrict__ local_out,
