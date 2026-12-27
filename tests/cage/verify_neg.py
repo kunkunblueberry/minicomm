@@ -89,13 +89,23 @@ STRUCT_NEG_CASES = [
         "unauthorized-struct",
     ),
     (
+        "neg_comment_and_digit_sep.cuh",
+        "namespace minicomm { constexpr int kN = 1'000; struct/**/Sneaky final { int x; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
+        "neg_scoped_bufferslot.cuh",
+        "namespace minicomm { struct BufferSlot { int x; }; }\n",
+        "unauthorized-struct",
+    ),
+    (
         "neg_dup_topology.cuh",
-        "namespace minicomm { struct MoEShape { int rank; int world_size; int max_tokens; }; }\n",
+        "namespace minicomm { struct MoEShape { int rank{}; int world_size; int max_tokens; }; }\n",
         "duplicate-topology-field",
     ),
     (
         "neg_nested_bag.cuh",
-        "namespace minicomm { struct MoERoutePlan { PeerMem data; PeerCtrl ctrl; }; }\n",
+        "namespace minicomm { struct MoERoutePlan { void f() {} PeerMem data; }; }\n",
         "nested-pod-bag",
     ),
     (
@@ -105,12 +115,12 @@ STRUCT_NEG_CASES = [
     ),
     (
         "neg_class_bypass.cuh",
-        "namespace minicomm { class SneakyChannel { void* p; }; }\n",
+        "namespace minicomm { class SneakyChannel final { void* p; }; }\n",
         "unauthorized-struct",
     ),
     (
         "neg_kernel_param.cuh",
-        "namespace minicomm { __global__ void bad_k(PeerBufferView v) {} }\n",
+        "namespace minicomm { __global__ __launch_bounds__(128) void bad_k(PeerBufferView v) {} }\n",
         "forbidden-kernel-param",
     ),
     (
@@ -137,24 +147,33 @@ def run_struct_cage_tests(source_root, tmp_dir):
     else:
         sys.stdout.write("[cage] struct_pos_real: PASS (include/minicomm clean)\n")
 
-    # Negative checks: each rule verified independently so deleting any rule fails CTest.
+    # Negative checks: each rule & edge case verified independently + --artifact deletion.
     for filename, content, expected_err in STRUCT_NEG_CASES:
         case_dir = tmp_dir / filename.replace(".", "_")
         case_dir.mkdir(parents=True, exist_ok=True)
         (case_dir / filename).write_text(content, encoding="utf-8")
+        dummy_art = case_dir / "libdummy.a"
+        dummy_art.write_text("dummy", encoding="utf-8")
         res = subprocess.run(
-            [sys.executable, str(checker), "--include-dir", str(case_dir)],
+            [
+                sys.executable,
+                str(checker),
+                "--include-dir",
+                str(case_dir),
+                "--artifact",
+                str(dummy_art),
+            ],
             capture_output=True,
             text=True,
         )
-        if res.returncode == 0 or expected_err not in res.stderr:
+        if res.returncode == 0 or expected_err not in res.stderr or dummy_art.exists():
             sys.stderr.write(
-                f"[cage] {filename}: expected failure containing '{expected_err}', "
-                f"rc={res.returncode}, stderr:\n{res.stderr}\n"
+                f"[cage] {filename}: expected failure containing '{expected_err}' and artifact "
+                f"deleted, rc={res.returncode}, art_exists={dummy_art.exists()}, stderr:\n{res.stderr}\n"
             )
             failures += 1
         else:
-            sys.stdout.write(f"[cage] {filename}: PASS (struct blocked: {expected_err})\n")
+            sys.stdout.write(f"[cage] {filename}: PASS (struct blocked + artifact removed: {expected_err})\n")
     return failures
 
 

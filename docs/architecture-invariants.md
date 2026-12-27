@@ -1,6 +1,6 @@
 # minicomm 核心架构不变量
 
-本文档固化 `minicomm` 单机多卡通信库的第一性原理数据模型与结构体铁笼规则。凡新增原语或重构接口，必须遵守以下边界；违反项会在构建阶段直接被 `cmake/check_structs.py` 拦截失败。
+本文档固化 `minicomm` 单机多卡通信库的第一性原理数据模型与公开头文件结构体铁笼规则。凡在 `include/minicomm/` 下新增原语或重构接口，必须遵守以下边界；违反项会在每次构建（含增量构建）直接被 `cmake/check_structs.py` 拦截失败。
 
 ## 1. 全库只有 2 种同步机制、3 个设备状态、3 块显存
 
@@ -18,7 +18,7 @@
 
 ## 2. 正交 POD 参数模型（禁止套娃打包袋）
 
-所有 CUDA 核函数只按需接收以下 **4 个正交 POD**（不嵌套、不重复携带 `rank`/`world_size`）：
+所有 CUDA 核函数按需接收以下 **4 个核心正交 POD**（外加局部/定向视图 `P2PChannel`、`MoERoutePlan`、`MoEDispatchRecv`；全部不嵌套、不重复携带 `rank`/`world_size`）：
 
 ```text
 // 1. 唯一拓扑身份源（8 B）
