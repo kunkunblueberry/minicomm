@@ -190,24 +190,40 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
     ++salt;
   }
 
-  // depth=1 verification on 2-step (2 calls -> 2*2=4 epochs on W>1, slot 1 must remain 0).
-  const std::size_t d1_c = 1025;
-  minicomm::launch_allreduce_2step_fp32(g, ctrl1, src, dst, d1_c, stream, 0, kTimeoutNs);
-  minicomm::launch_allreduce_2step_fp32(g, ctrl1, src, dst, d1_c, stream, 0, kTimeoutNs);
+  // depth=1 verification on 2-step (2 calls -> 4 epochs for all W>=1, slot 1 stays 0, verify values).
+  constexpr std::size_t kD1C = 1025;
+  std::vector<float> h_d1_in(kD1C);
+  for (std::size_t i = 0; i < kD1C; ++i) h_d1_in[i] = fp32_val(g.rank, i, 55);
+  CUDA_OK(cudaMemcpyAsync(src.ptrs[g.rank], h_d1_in.data(), kD1C * sizeof(float),
+                          cudaMemcpyHostToDevice, stream));
+  minicomm::launch_allreduce_2step_fp32(g, ctrl1, src, dst, kD1C, stream, 0, kTimeoutNs);
+  CUDA_OK(cudaMemsetAsync(dst.ptrs[g.rank], 0xA5, kD1C * sizeof(float), stream));
+  minicomm::launch_allreduce_2step_fp32(g, ctrl1, src, dst, kD1C, stream, 0, kTimeoutNs);
   CUDA_OK(cudaStreamSynchronize(stream));
   minicomm::ChannelCtrl h_c1{};
   CUDA_OK(cudaMemcpy(&h_c1, ctrl1.ptrs[g.rank], sizeof(h_c1), cudaMemcpyDeviceToHost));
-  const std::uint64_t exp_d1_seq = (g.world_size > 1) ? 4ULL : 2ULL;
-  if (h_c1.gpu_seq.value != exp_d1_seq) std::exit(9);
+  if (h_c1.gpu_seq.value != 4ULL) std::exit(9);
   for (int p = 0; p < g.world_size; ++p) {
-    if (p != g.rank && (h_c1.ready[0][p].value != exp_d1_seq || h_c1.ack[0][p].value != exp_d1_seq ||
+    if (p != g.rank && (h_c1.ready[0][p].value != 4ULL || h_c1.ack[0][p].value != 4ULL ||
                         h_c1.ready[1][p].value != 0ULL || h_c1.ack[1][p].value != 0ULL)) {
       std::exit(10);
     }
   }
+  std::vector<float> h_d1_out(kD1C);
+  CUDA_OK(cudaMemcpy(h_d1_out.data(), dst.ptrs[g.rank], kD1C * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+  for (std::size_t i = 0; i < kD1C; ++i) {
+    float exp = 0.0f;
+    for (int r = 0; r < g.world_size; ++r) exp += fp32_val(r, i, 55);
+    if (std::memcmp(&h_d1_out[i], &exp, sizeof(float)) != 0) std::exit(14);
+  }
 
-  // Frozen CUDA Graph using auto-dispatch `launch_allreduce_fp32` (small 1-shot + large 2-step).
+  // Frozen CUDA Graph using auto-dispatch `launch_allreduce_fp32` (small 1-shot + large 2-step)
+  // into two separate IPC dst buffers so both outputs are verified independently!
+  constexpr std::size_t kSmallC = 256;
   constexpr std::size_t kBigC = 131072;  // 512 KiB (> 256 KiB -> 2-step)
+  const int dst_s_id = res.alloc_buffer(kSmallC * sizeof(float));
+  const auto dst_small = res.buffer_mem(dst_s_id);
   std::vector<float> hin(kBigC);
   for (std::size_t i = 0; i < kBigC; ++i) hin[i] = fp32_val(g.rank, i, 99);
   CUDA_OK(cudaMemcpy(src.ptrs[g.rank], hin.data(), kBigC * sizeof(float), cudaMemcpyHostToDevice));
@@ -217,14 +233,16 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
   cudaGraph_t gr = nullptr;
   cudaGraphExec_t ge = nullptr;
   CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-  minicomm::launch_allreduce_fp32(g, ctrl2, src, dst, 256, stream, 0, kTimeoutNs);    // 1 epoch
-  minicomm::launch_allreduce_fp32(g, ctrl2, src, dst, kBigC, stream, 0, kTimeoutNs);  // 2 epochs (W>1)
+  minicomm::launch_allreduce_fp32(g, ctrl2, src, dst_small, kSmallC, stream, 0, kTimeoutNs);
+  minicomm::launch_allreduce_fp32(g, ctrl2, src, dst, kBigC, stream, 0, kTimeoutNs);
   CUDA_OK(cudaStreamEndCapture(stream, &gr));
   CUDA_OK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
 
   res.freeze();
   const auto wb = minicomm::wrap_stats();
   for (int rep = 0; rep < 3; ++rep) {
+    fill_u8_kernel<<<8, 256, 0, stream>>>(static_cast<std::uint8_t*>(dst_small.ptrs[g.rank]),
+                                          kSmallC * sizeof(float), 0xA5u);
     fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(dst.ptrs[g.rank]),
                                            kBigC * sizeof(float), 0xA5u);
     CUDA_OK(cudaGraphLaunch(ge, stream));
@@ -238,8 +256,15 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
   const std::uint64_t exp_delta = 3ULL * ((g.world_size > 1) ? 3ULL : 2ULL);
   if (h_c2_a.gpu_seq.value != h_c2_b.gpu_seq.value + exp_delta) std::exit(12);
 
-  std::vector<float> hout(kBigC);
+  std::vector<float> hsout(kSmallC), hout(kBigC);
+  CUDA_OK(cudaMemcpy(hsout.data(), dst_small.ptrs[g.rank], kSmallC * sizeof(float),
+                     cudaMemcpyDeviceToHost));
   CUDA_OK(cudaMemcpy(hout.data(), dst.ptrs[g.rank], kBigC * sizeof(float), cudaMemcpyDeviceToHost));
+  for (std::size_t i = 0; i < kSmallC; ++i) {
+    float exp = 0.0f;
+    for (int r = 0; r < g.world_size; ++r) exp += fp32_val(r, i, 99);
+    if (std::memcmp(&hsout[i], &exp, sizeof(float)) != 0) std::exit(15);
+  }
   for (std::size_t i = 0; i < kBigC; ++i) {
     float exp = 0.0f;
     for (int r = 0; r < g.world_size; ++r) exp += fp32_val(r, i, 99);
@@ -313,15 +338,28 @@ int run_death_tests() {
     minicomm::PeerMem bad_dst{{d0, s0}, 1024};
     minicomm::launch_allreduce_2step_fp32(g, ctrl, src, bad_dst, 16, nullptr);
   });
+  fails += expect_abort("2step_dst_overlaps_peer_dst", [&]() {
+    minicomm::PeerMem ovl_dst{{d0, d0 + 16}, 512};
+    minicomm::launch_allreduce_2step_fp32(g, ctrl, src, ovl_dst, 8, nullptr);
+  });
+  fails += expect_abort("auto_small_src_overlaps_peer_dst", [&]() {
+    minicomm::PeerMem bad_dst{{d0, s0}, 1024};
+    minicomm::launch_allreduce_fp32(g, ctrl, src, bad_dst, 8, nullptr);
+  });
   fails += expect_abort("rs_recv_count_overflow", [&]() {
     minicomm::launch_reduce_scatter_fp32(g, ctrl, src, d0, (static_cast<std::size_t>(-1) / 8u) + 1u,
                                          nullptr);
   });
   fails += expect_abort("ag_send_bytes_overflow", [&]() {
-    minicomm::launch_all_gather(g, ctrl, src, d0, (static_cast<std::size_t>(-1) / 2u) + 1u, nullptr);
+    // Use low dummy addresses with src.bytes == sb so removing the overflow guard would NOT fail
+    // on src capacity or address wraparound!
+    const std::size_t sb = (static_cast<std::size_t>(-1) / 2u) + 1u;
+    minicomm::PeerMem big_src{{reinterpret_cast<void*>(0x100000ULL),
+                               reinterpret_cast<void*>(0x200000ULL)}, sb};
+    minicomm::launch_all_gather(g, ctrl, big_src, reinterpret_cast<void*>(0x300000ULL), sb, nullptr);
   });
   if (fails == 0) {
-    std::printf("[rs_ag_2step] PASS (3/3 SIGABRT death tests)\n");
+    std::printf("[rs_ag_2step] PASS (5/5 SIGABRT death tests)\n");
     std::fflush(stdout);
   }
   return fails;

@@ -44,20 +44,13 @@ __device__ __forceinline__ void allreduce_ack_cta(const CommGroup& g, const Peer
     wait_sys(&local_ctrl->ack[s][r].value, e, timeout_ns);
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    local_ctrl->gpu_seq.value = e;
-  }
+  if (threadIdx.x == 0) local_ctrl->gpu_seq.value = e;
 }
-
-__global__ inline void allreduce_ready_kernel(CommGroup g, PeerCtrl ctrl,
-                                              std::uint64_t timeout_ns) {
-  if (blockIdx.x != 0) return;
-  allreduce_ready_cta(g, ctrl, timeout_ns);
+__global__ inline void allreduce_ready_kernel(CommGroup g, PeerCtrl ctrl, std::uint64_t timeout_ns) {
+  if (blockIdx.x == 0) allreduce_ready_cta(g, ctrl, timeout_ns);
 }
-
 __global__ inline void allreduce_ack_kernel(CommGroup g, PeerCtrl ctrl, std::uint64_t timeout_ns) {
-  if (blockIdx.x != 0) return;
-  allreduce_ack_cta(g, ctrl, timeout_ns);
+  if (blockIdx.x == 0) allreduce_ack_cta(g, ctrl, timeout_ns);
 }
 
 // Partition `count` elements into W 16B-aligned slices by ceiling vector groups `V = 16/sizeof(T)`.
@@ -75,15 +68,9 @@ __host__ __device__ __forceinline__ void allreduce_slice_bounds(std::size_t coun
   const std::size_t g_cnt = base + (ur < rem ? 1u : 0u);
   const std::size_t g_start = ur * base + (ur < rem ? ur : rem);
   const std::size_t s = g_start * kV;
-  if (s >= count || g_cnt == 0u) {
-    *out_start = count;
-    *out_len = 0u;
-    return;
-  }
-  const std::size_t avail = count - s;
-  const std::size_t want = g_cnt * kV;
-  *out_start = s;
-  *out_len = (want < avail) ? want : avail;
+  if (s >= count || g_cnt == 0u) { *out_start = count; *out_len = 0u; return; }
+  const std::size_t avail = count - s, want = g_cnt * kV;
+  *out_start = s; *out_len = (want < avail) ? want : avail;
 }
 
 // Deterministic rank-order (0..W-1) FP32 accumulation of `[src_elem_off, src_elem_off + count)`
@@ -381,6 +368,29 @@ inline void launch_all_gather(const CommGroup& g, const PeerCtrl& ctrl, const Pe
   allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
 }
 
+inline void validate_src_dst_ipc(const CommGroup& g, const PeerCtrl& ctrl, const PeerMem& src,
+                                 const PeerMem& dst, std::size_t min_bytes) noexcept {
+  validate_ipc_pairwise(g, ctrl, src, min_bytes, 15u);
+  validate_ipc_pairwise(g, ctrl, dst, min_bytes, 15u);
+  for (int r1 = 0; r1 < g.world_size; ++r1) {
+    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(src.ptrs[r1]);
+    const std::uintptr_t d1_lo = reinterpret_cast<std::uintptr_t>(dst.ptrs[r1]);
+    for (int r2 = 0; r2 < g.world_size; ++r2) {
+      const std::uintptr_t d2_lo = reinterpret_cast<std::uintptr_t>(dst.ptrs[r2]);
+      if (s_lo < d2_lo + dst.bytes && d2_lo < s_lo + src.bytes) {
+        std::fprintf(stderr, "[minicomm][allreduce] FATAL src overlaps dst\n");
+        std::fflush(stderr);
+        std::abort();
+      }
+      if (r1 < r2 && d1_lo < d2_lo + dst.bytes && d2_lo < d1_lo + dst.bytes) {
+        std::fprintf(stderr, "[minicomm][allreduce] FATAL dst overlaps peer dst\n");
+        std::fflush(stderr);
+        std::abort();
+      }
+    }
+  }
+}
+
 template <typename T>
 inline void launch_allreduce_2step_impl(const CommGroup& g, const PeerCtrl& ctrl,
                                         const PeerMem& src, const PeerMem& dst, std::size_t count,
@@ -393,19 +403,7 @@ inline void launch_allreduce_2step_impl(const CommGroup& g, const PeerCtrl& ctrl
     std::abort();
   }
   const std::size_t bytes = count * sizeof(T);
-  validate_ipc_pairwise(g, ctrl, src, bytes, 15u);
-  validate_ipc_pairwise(g, ctrl, dst, bytes, 15u);
-  for (int r1 = 0; r1 < g.world_size; ++r1) {
-    const std::uintptr_t s_lo = reinterpret_cast<std::uintptr_t>(src.ptrs[r1]);
-    for (int r2 = 0; r2 < g.world_size; ++r2) {
-      const std::uintptr_t d_lo = reinterpret_cast<std::uintptr_t>(dst.ptrs[r2]);
-      if (s_lo < d_lo + dst.bytes && d_lo < s_lo + src.bytes) {
-        std::fprintf(stderr, "[minicomm][allreduce] FATAL 2-step src overlaps dst\n");
-        std::fflush(stderr);
-        std::abort();
-      }
-    }
-  }
+  validate_src_dst_ipc(g, ctrl, src, dst, bytes);
 
   // Step 1 (epoch e1): ReduceScatter own 16B-aligned vector-group slice into dst.ptrs[me].
   std::size_t my_start = 0, my_len = 0;
@@ -426,8 +424,8 @@ inline void launch_allreduce_2step_impl(const CommGroup& g, const PeerCtrl& ctrl
     if (count > 0) {
       allreduce_2step_ag_kernel<T><<<eff_ctas, 256, 0, stream>>>(g, dst, count);
     }
-    allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
   }
+  allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
 }
 
 inline void launch_allreduce_1shot_fp32(const CommGroup& g, const PeerCtrl& c, const PeerMem& s,
@@ -471,7 +469,7 @@ inline void launch_allreduce_auto_impl(const CommGroup& g, const PeerCtrl& c, co
     std::abort();
   }
   if (g.world_size == 1 || n <= (kAllReduce2StepMinBytes / sizeof(T))) {
-    validate_ipc_pairwise(g, c, d, n * sizeof(T), 15u);
+    validate_src_dst_ipc(g, c, s, d, n * sizeof(T));
     launch_allreduce_1shot_impl<T>(g, c, s, d.ptrs[g.rank], n, st, mc, to);
   } else {
     launch_allreduce_2step_impl<T>(g, c, s, d, n, st, mc, to);
