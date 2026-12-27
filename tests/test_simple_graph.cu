@@ -29,13 +29,11 @@ __device__ __forceinline__ std::uint64_t graph_word(int src, int dst, std::uint6
   return x ^ (x >> 27);
 }
 
-// Runs BEFORE launch_simple_exchange inside the captured Graph: reads `gpu_seq + 1` so every
-// Graph replay generates fresh, unique per-round data across all (src, dst, idx).
-__global__ void gen_input_kernel(minicomm::ChannelView ch, std::uint64_t* local_src,
-                                 std::size_t peer_words) {
-  const std::uint64_t epoch = minicomm::channel_current_epoch(ch);
-  const int me = ch.data.rank;
-  const int ws = ch.data.world_size;
+__global__ void gen_input_kernel(minicomm::CommGroup g, minicomm::PeerCtrl ctrl,
+                                 std::uint64_t* local_src, std::size_t peer_words) {
+  const std::uint64_t epoch = minicomm::ctrl_current_epoch(g, ctrl);
+  const int me = g.rank;
+  const int ws = g.world_size;
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   const std::size_t total = static_cast<std::size_t>(ws) * peer_words;
@@ -46,13 +44,12 @@ __global__ void gen_input_kernel(minicomm::ChannelView ch, std::uint64_t* local_
   }
 }
 
-// Runs AFTER launch_simple_exchange inside the captured Graph: `gpu_seq` has just advanced to
-// `epoch`, so verify all `ws` slices (including self) and accumulate errors across all replays.
-__global__ void verify_output_kernel(minicomm::ChannelView ch, const std::uint64_t* local_dst,
-                                     std::size_t peer_words, int* acc_errors) {
-  const std::uint64_t epoch = minicomm::channel_ctrl_ptr(ch, ch.ctrl.rank)->gpu_seq.value;
-  const int me = ch.data.rank;
-  const int ws = ch.data.world_size;
+__global__ void verify_output_kernel(minicomm::CommGroup g, minicomm::PeerCtrl ctrl,
+                                     const std::uint64_t* local_dst, std::size_t peer_words,
+                                     int* acc_errors) {
+  const std::uint64_t epoch = ctrl.ptrs[g.rank]->gpu_seq.value;
+  const int me = g.rank;
+  const int ws = g.world_size;
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   const std::size_t total = static_cast<std::size_t>(ws) * peer_words;
@@ -72,9 +69,9 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
 
   const int data_id = res.alloc_buffer(2 * static_cast<std::size_t>(world_size) * kPeerBytes);
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const minicomm::ChannelView ch =
-      minicomm::make_channel_view(res.buffer_view(data_id), res.buffer_view(ctrl_id), kPeerBytes,
-                                  /*depth=*/2);
+  const auto g = res.group();
+  const auto data = res.buffer_mem(data_id);
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
 
   cudaStream_t stream = nullptr;
   std::uint64_t* d_src = nullptr;
@@ -90,7 +87,7 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
   }
 
   // 1. Verify 0-byte sync exchange before Graph capture (increments gpu_seq by 1).
-  minicomm::launch_simple_exchange(ch, d_src, d_dst, 0, stream, kTimeoutNs);
+  minicomm::launch_simple_exchange(g, ctrl, data, d_src, d_dst, 0, stream, kTimeoutNs);
   if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
     std::exit(3);
   }
@@ -99,9 +96,9 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t graph_exec = nullptr;
   if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) std::exit(4);
-  gen_input_kernel<<<16, 256, 0, stream>>>(ch, d_src, kPeerWords);
-  minicomm::launch_simple_exchange(ch, d_src, d_dst, kPeerBytes, stream, kTimeoutNs, 8);
-  verify_output_kernel<<<16, 256, 0, stream>>>(ch, d_dst, kPeerWords, d_errors);
+  gen_input_kernel<<<16, 256, 0, stream>>>(g, ctrl, d_src, kPeerWords);
+  minicomm::launch_simple_exchange(g, ctrl, data, d_src, d_dst, kPeerBytes, stream, kTimeoutNs, 8);
+  verify_output_kernel<<<16, 256, 0, stream>>>(g, ctrl, d_dst, kPeerWords, d_errors);
   if (cudaStreamEndCapture(stream, &graph) != cudaSuccess ||
       cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
     std::exit(5);
@@ -127,8 +124,8 @@ void run_rank(int rank, int world_size, const std::string& uds_path, int replays
   int h_err = -1;
   std::uint64_t h_seq = 0;
   if (cudaMemcpy(&h_err, d_errors, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
-      cudaMemcpy(&h_seq, &static_cast<minicomm::ChannelCtrl*>(ch.ctrl.ptrs[rank])->gpu_seq.value,
-                 sizeof(std::uint64_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+      cudaMemcpy(&h_seq, &ctrl.ptrs[rank]->gpu_seq.value, sizeof(std::uint64_t),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
     std::exit(9);
   }
 

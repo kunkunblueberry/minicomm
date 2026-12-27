@@ -274,8 +274,9 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
 
   const int src_id = res.register_buffer(d_src, io_bytes);
   const int direct_ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const auto direct_ch =
-      minicomm::make_direct_all_to_all(res.buffer_view(src_id), res.buffer_view(direct_ctrl_id));
+  const auto g = res.group();
+  const auto src_mem = res.buffer_mem(src_id);
+  const auto direct_ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(direct_ctrl_id));
 
   // Pre-benchmark full byte-for-byte verification on 16 MiB/peer for BOTH NCCL-UBR and Direct Pull.
   int* d_err = nullptr;
@@ -296,8 +297,8 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
       }
       NCCL_CHECK(ncclGroupEnd());
     } else {
-      minicomm::launch_all_to_all_direct(direct_ch, d_dst, kMaxA2aPeerBytes, stream, kTimeoutNs,
-                                         24);
+      minicomm::launch_all_to_all_direct(g, direct_ctrl, src_mem, d_dst, kMaxA2aPeerBytes, stream,
+                                         kTimeoutNs, 24);
     }
     check_verify_kernel<<<64, 256, 0, stream>>>(static_cast<const std::uint8_t*>(d_dst), rank,
                                                 world_size, kMaxA2aPeerBytes, salt, d_err);
@@ -343,11 +344,13 @@ void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
     });
 
     const double mc24_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
-      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs, 24);
+      minicomm::launch_all_to_all_direct(g, direct_ctrl, src_mem, d_dst, pb, stream, kTimeoutNs,
+                                         24);
     });
 
     const double mc96_us = time_op_us(boot, stream, warmup, iters, use_graph, [&](int) {
-      minicomm::launch_all_to_all_direct(direct_ch, d_dst, pb, stream, kTimeoutNs, 96);
+      minicomm::launch_all_to_all_direct(g, direct_ctrl, src_mem, d_dst, pb, stream, kTimeoutNs,
+                                         96);
     });
 
     const double remote_gb =
