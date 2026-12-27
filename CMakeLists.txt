@@ -141,6 +141,13 @@ if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
   target_compile_options(bench_comm_gemm_overlap PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+  add_executable(bench_allreduce_vs_nccl tests/bench_allreduce_vs_nccl.cu)
+  target_include_directories(bench_allreduce_vs_nccl PRIVATE "${NCCL_INCLUDE_DIR}")
+  target_link_libraries(bench_allreduce_vs_nccl PRIVATE minicomm "${NCCL_LIBRARY}")
+  target_compile_options(bench_allreduce_vs_nccl PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 endif()
 
 set(_cage_cuda_inc_args "")

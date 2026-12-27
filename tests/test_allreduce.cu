@@ -142,8 +142,8 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   CUDA_OK(cudaStreamCreate(&stream));
   CUDA_OK(cudaMalloc(&d_dst, kMaxBytes));
 
-  // 1) Exhaustive count sweep (0, tails, 64 KiB fused boundary, boundary+1, 1 MiB) + slow rank 0.
-  const std::size_t counts[] = {0, 1, 3, 7, 8, 15, 257, 16384, 16385, kMaxCount};
+  // 1) Exhaustive count sweep (0, tails, 8 KiB fused boundary 2048/2049 & 4096/4097, 64 KiB, 1 MiB).
+  const std::size_t counts[] = {0, 1, 3, 7, 8, 15, 257, 2048, 2049, 4096, 4097, 16385, kMaxCount};
   int salt = 1;
   for (std::size_t c : counts) {
     verify_fp32_case(g, ctrl2, src, static_cast<float*>(d_dst), c, salt++, 0, c == 257, stream);
@@ -236,9 +236,9 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
 
   if (rank == 0) {
     std::printf(
-        "[allreduce] PASS (W=%d, FP32+BF16 10 counts + slow-rank + max_ctas=1/2 + depth=1 + "
+        "[allreduce] PASS (W=%d, FP32+BF16 %zu counts + slow-rank + max_ctas=1/2 + depth=1 + "
         "4x frozen mixed-empty Graph, wrap +0)\n",
-        world_size);
+        world_size, sizeof(counts) / sizeof(counts[0]));
     std::fflush(stdout);
   }
   std::exit(0);
