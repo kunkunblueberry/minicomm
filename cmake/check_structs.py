@@ -121,9 +121,9 @@ def extract_member_stmts(body: str):
     return stmts
 
 
-def is_in_private_section(class_body: str, rel_pos: int) -> bool:
-    """Return True if `rel_pos` inside a `class` body is under `private:` (default for class)."""
-    access = "private"
+def is_in_private_section(class_body: str, rel_pos: int, default_access: str) -> bool:
+    """Return True if `rel_pos` inside a class/struct body is under `private:`."""
+    access = default_access
     depth = 0
     i = 0
     limit = min(rel_pos, len(class_body))
@@ -171,7 +171,7 @@ def check_header(path: Path, rel_name: str):
             continue
         matches.append((m, brace_open, brace_close))
         if m.group(2) == "CommResources" and rel_name == "resources.hpp":
-            comm_resources_spans.append((brace_open, brace_close))
+            comm_resources_spans.append((m.group(1), brace_open, brace_close))
 
     for m, brace_open, brace_close in matches:
         kw = m.group(1)
@@ -181,8 +181,13 @@ def check_header(path: Path, rel_name: str):
         line_no = clean.count("\n", 0, m.start()) + 1
 
         in_private_comm_resources = any(
-            lo < m.start() < hi and is_in_private_section(clean[lo + 1 : hi], m.start() - (lo + 1))
-            for lo, hi in comm_resources_spans
+            lo < m.start() < hi
+            and is_in_private_section(
+                clean[lo + 1 : hi],
+                m.start() - (lo + 1),
+                "private" if outer_kw == "class" else "public",
+            )
+            for outer_kw, lo, hi in comm_resources_spans
         )
         is_private_buffer_slot = (
             name == "BufferSlot" and rel_name == "resources.hpp" and in_private_comm_resources
@@ -208,8 +213,10 @@ def check_header(path: Path, rel_name: str):
                 continue
             if stmt.startswith(("using ", "typedef ", "friend ", "static_assert")):
                 continue
-            if stmt.startswith(("struct ", "class ", "enum ")) and (
-                "{" in stmt or re.match(r"^(?:struct|class|enum)\s+[A-Za-z_][A-Za-z0-9_]*\s*$", stmt)
+            if re.match(
+                r"^(?:struct|class|enum)\s+(?:class\s+)?[A-Za-z_][A-Za-z0-9_]*"
+                r"(?:\s+final)?(?:\s*:[^{;]+)?\s*(?:\{|$)",
+                stmt,
             ):
                 continue
             # Skip methods/constructors: `(` appearing before any initializer `=` or `{`.

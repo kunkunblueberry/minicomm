@@ -95,7 +95,7 @@ STRUCT_NEG_CASES = [
     ),
     (
         "resources.hpp",
-        "namespace minicomm { class CommResources { public: struct BufferSlot { PeerBufferView v; }; }; }\n",
+        "namespace minicomm { struct CommResources { struct BufferSlot { PeerBufferView v; }; }; }\n",
         "unauthorized-struct",
     ),
     (
@@ -120,7 +120,7 @@ STRUCT_NEG_CASES = [
     ),
     (
         "neg_nested_elaborated.cuh",
-        "namespace minicomm { struct MoERoutePlan { struct PeerMem data; }; }\n",
+        "namespace minicomm { struct MoERoutePlan { struct PeerMem data{}; }; }\n",
         "nested-pod-bag",
     ),
     (
