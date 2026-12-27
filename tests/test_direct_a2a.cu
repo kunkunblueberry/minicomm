@@ -83,10 +83,10 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
 
   const int src_id = res.alloc_buffer(src_cap);
   const int ctrl_id = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const auto src_v = res.buffer_view(src_id);
-  const auto ctrl_v = res.buffer_view(ctrl_id);
-  const auto ch = minicomm::make_direct_all_to_all(src_v, ctrl_v);
-  auto* d_src = static_cast<std::uint8_t*>(src_v.ptrs[rank]);
+  const auto g = res.group();
+  const auto src_mem = res.buffer_mem(src_id);
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(ctrl_id));
+  auto* d_src = static_cast<std::uint8_t*>(src_mem.ptrs[rank]);
 
   struct Case {
     std::size_t peer_bytes;
@@ -113,8 +113,8 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
       fill_src_kernel<<<32, 256, 0, stream>>>(d_src, rank, world_size, c.peer_bytes, c.salt);
     }
     const int budget = (c.peer_bytes == 524288) ? 24 : 96;
-    minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, c.peer_bytes, stream, kTimeoutNs,
-                                       budget);
+    minicomm::launch_all_to_all_direct(g, ctrl, src_mem, d_dst + kGuard, c.peer_bytes, stream,
+                                       kTimeoutNs, budget);
     verify_dst_kernel<<<32, 256, 0, stream>>>(d_dst, window, kGuard, rank, world_size, c.peer_bytes,
                                               c.salt, d_errors);
     int h_err = -1;
@@ -136,14 +136,14 @@ void run_rank(int rank, int world_size, const std::string& uds_path) {
   cudaGraphExec_t graph_exec = nullptr;
   if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) std::exit(5);
   fill_src_kernel<<<16, 256, 0, stream>>>(d_src, rank, world_size, 4096, 50u);
-  minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, 4096, stream, kTimeoutNs);
+  minicomm::launch_all_to_all_direct(g, ctrl, src_mem, d_dst + kGuard, 4096, stream, kTimeoutNs);
   verify_dst_kernel<<<16, 256, 0, stream>>>(d_dst + kGuard,
                                             static_cast<std::size_t>(world_size) * 4096, 0, rank,
                                             world_size, 4096, 50u, d_errors);
   fill_canary_kernel<<<32, 256, 0, stream>>>(d_dst + kGuard,
                                              static_cast<std::size_t>(world_size) * 262144);
   fill_src_kernel<<<32, 256, 0, stream>>>(d_src, rank, world_size, 262144, 51u);
-  minicomm::launch_all_to_all_direct(ch, d_dst + kGuard, 262144, stream, kTimeoutNs);
+  minicomm::launch_all_to_all_direct(g, ctrl, src_mem, d_dst + kGuard, 262144, stream, kTimeoutNs);
   verify_dst_kernel<<<32, 256, 0, stream>>>(d_dst + kGuard,
                                             static_cast<std::size_t>(world_size) * 262144, 0, rank,
                                             world_size, 262144, 51u, d_errors);
@@ -218,9 +218,11 @@ int run_overlap_death_test(bool overlap_ctrl) {
     res.init(minicomm::ResourceConfig{0, 1, 0, uds, 5000});
     const int sid = res.alloc_buffer(4096);
     const int cid = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-    const auto ch = minicomm::make_direct_all_to_all(res.buffer_view(sid), res.buffer_view(cid));
-    void* bad_dst = overlap_ctrl ? ch.ctrl.ptrs[0] : ch.src.ptrs[0];
-    minicomm::launch_all_to_all_direct(ch, bad_dst, 8, nullptr, kTimeoutNs);
+    const auto g = res.group();
+    const auto src_mem = res.buffer_mem(sid);
+    const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(cid));
+    void* bad_dst = overlap_ctrl ? static_cast<void*>(ctrl.ptrs[0]) : src_mem.ptrs[0];
+    minicomm::launch_all_to_all_direct(g, ctrl, src_mem, bad_dst, 8, nullptr, kTimeoutNs);
     std::exit(0);
   }
   int st = 0;

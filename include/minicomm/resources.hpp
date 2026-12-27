@@ -11,6 +11,23 @@ namespace minicomm {
 
 inline constexpr int kMaxBuffers = 16;
 
+// Orthogonal topology identity (8 B) — single source of truth for rank & world_size.
+struct CommGroup {
+  int rank;
+  int world_size;
+};
+
+static_assert(sizeof(CommGroup) == 8, "CommGroup must be 8 bytes");
+static_assert(std::is_trivially_copyable_v<CommGroup>, "CommGroup must be trivially copyable POD");
+
+// Orthogonal cross-rank memory address book (72 B) — no duplicated rank/world_size.
+struct PeerMem {
+  void* ptrs[kMaxRanks];
+  std::size_t bytes;
+};
+
+static_assert(std::is_trivially_copyable_v<PeerMem>, "PeerMem must be trivially copyable POD");
+
 struct PeerBufferView {
   void* ptrs[kMaxRanks];
   std::size_t bytes;
@@ -45,6 +62,14 @@ class CommResources {
   int alloc_buffer(std::size_t bytes);
   int register_buffer(void* local_ptr, std::size_t bytes);
   PeerBufferView buffer_view(int buf_id) const noexcept;
+  CommGroup group() const noexcept { return CommGroup{rank_, world_size_}; }
+  PeerMem buffer_mem(int buf_id) const noexcept {
+    const PeerBufferView v = buffer_view(buf_id);
+    PeerMem m{};
+    for (int r = 0; r < kMaxRanks; ++r) m.ptrs[r] = v.ptrs[r];
+    m.bytes = v.bytes;
+    return m;
+  }
   void freeze();
   void barrier();
   void destroy() noexcept;

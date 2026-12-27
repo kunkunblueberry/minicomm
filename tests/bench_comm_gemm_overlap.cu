@@ -171,7 +171,9 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
   NCCL_CHECK(ncclCommRegister(nccl_comm, d_dst, io_bytes, &reg_dst));
   const int sid = res.register_buffer(d_src, io_bytes);
   const int cid = res.alloc_buffer(sizeof(minicomm::ChannelCtrl));
-  const auto ch = minicomm::make_direct_all_to_all(res.buffer_view(sid), res.buffer_view(cid));
+  const auto g = res.group();
+  const auto src_mem = res.buffer_mem(sid);
+  const auto ctrl = minicomm::make_peer_ctrl(g, res.buffer_mem(cid));
   int* d_err = nullptr;
   CUDA_CHECK(cudaMalloc(&d_err, sizeof(int)));
 
@@ -194,7 +196,8 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds_b
       }
       NCCL_CHECK(ncclGroupEnd());
     } else {
-      minicomm::launch_all_to_all_direct(ch, d_dst, kPeerBytes, st_comm, kTimeoutNs, mode_ctas);
+      minicomm::launch_all_to_all_direct(g, ctrl, src_mem, d_dst, kPeerBytes, st_comm, kTimeoutNs,
+                                         mode_ctas);
     }
   };
 
