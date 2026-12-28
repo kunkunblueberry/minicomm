@@ -193,6 +193,11 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
   CUDA_CHECK(cudaMemsetAsync(ll_v.ptrs[rank], 0x00, ll_v.bytes, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   boot.barrier();
+  auto poison_dst = [&](std::size_t bytes) {
+    CUDA_CHECK(cudaMemsetAsync(dst_v.ptrs[rank], 0xA5, bytes, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    boot.barrier();
+  };
   auto verify_p2p = [&](const char* tag, std::size_t bytes) {
     CUDA_CHECK(cudaMemsetAsync(d_p2p_err, 0, sizeof(int), stream));
     verify_p2p_pattern_kernel<<<64, 256, 0, stream>>>(
@@ -204,8 +209,6 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       std::fprintf(stderr, "[bench] P2P %s FAIL rank=%d bytes=%zu errs=%d\n", tag, rank, bytes, h_err);
       std::exit(4);
     }
-    CUDA_CHECK(cudaMemsetAsync(dst_v.ptrs[rank], 0xA5, bytes, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
     boot.barrier();
   };
 
@@ -227,18 +230,19 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
     const int iters = (bytes <= 65536) ? 200 : 30;
     const int ctas = (bytes >= (1u << 20)) ? 64 : (bytes >= 65536 ? 16 : 4);
 
-    // 1. NCCL Bidir Send+Recv (pre-verify + time)
+    // 1. NCCL Bidir Send+Recv (poison -> pre-verify -> time)
     auto run_nccl = [&]() {
       NCCL_CHECK(ncclGroupStart());
       NCCL_CHECK(ncclSend(src_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
       NCCL_CHECK(ncclRecv(dst_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
       NCCL_CHECK(ncclGroupEnd());
     };
+    poison_dst(bytes);
     run_nccl();
     verify_p2p("NCCL-pre", bytes);
     const double nccl_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_nccl(); });
 
-    // 2. minicomm Put Bidir (pre-verify + time)
+    // 2. minicomm Put Bidir (poison -> pre-verify -> time)
     auto run_put = [&]() {
       const std::uint64_t seq = sig_seq++;
       if (bytes <= 4096) {
@@ -251,22 +255,24 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       }
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[0].value, seq, kTimeoutNs);
     };
+    poison_dst(bytes);
     run_put();
     verify_p2p("Put-pre", bytes);
     const double put_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_put(); });
 
-    // 3. minicomm Get Bidir (pre-verify + time)
+    // 3. minicomm Get Bidir (poison -> pre-verify -> time)
     auto run_get = [&]() {
       const std::uint64_t seq = sig_seq++;
       p2p_get_kernel<<<ctas, 256, 0, stream>>>(dst_v.ptrs[rank], src_v.ptrs[peer], bytes);
       p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[1].value, seq);
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[1].value, seq, kTimeoutNs);
     };
+    poison_dst(bytes);
     run_get();
     verify_p2p("Get-pre", bytes);
     const double get_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_get(); });
 
-    // 4. minicomm LL16 Bidir (<= 16 KiB, pre-verify + time)
+    // 4. minicomm LL16 Bidir (<= 16 KiB, poison -> pre-verify -> time)
     double ll_us = 0.0;
     if (bytes <= 16384) {
       auto run_ll = [&]() {
@@ -278,6 +284,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
             static_cast<minicomm::LLPacket*>(ll_v.ptrs[rank]), &remote_slots[2].value,
             &local_slots[2].value, src_v.ptrs[rank], dst_v.ptrs[rank], bytes, f, r, kTimeoutNs);
       };
+      poison_dst(bytes);
       run_ll();
       verify_p2p("LL16-pre", bytes);
       ll_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_ll(); });

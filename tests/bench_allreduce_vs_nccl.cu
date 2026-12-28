@@ -47,9 +47,10 @@ __host__ __device__ __forceinline__ float bench_elem_val(int rank, std::size_t i
                                                          std::size_t slice_len = 0,
                                                          std::size_t slot_salt = 0) {
   const std::size_t slice_id = (slice_len > 0) ? (idx / slice_len) : 0u;
+  const float slot_pulse = ((idx & 63u) == (slot_salt & 63u)) ? 0.0625f : 0.0f;
   return 0.0625f * static_cast<float>(rank + 1) +
-         0.03125f * static_cast<float>((idx + slot_salt) % 13u) +
-         0.0625f * static_cast<float>(slice_id);
+         0.03125f * static_cast<float>(idx % 13u) +
+         0.0625f * static_cast<float>(slice_id) + slot_pulse;
 }
 
 __device__ __forceinline__ std::uint16_t bf16_bits(__nv_bfloat16 b) {
@@ -67,7 +68,7 @@ __global__ void fill_bf16_kernel(__nv_bfloat16* dst, std::size_t n, int rank,
   }
 }
 
-// 0-ULP bit-exact BF16 sum verification (exact for all W=1..8, all slices, all (idx+salt)%13).
+// 0-ULP bit-exact BF16 sum verification (exact for all W=1..8, all slices, all 64 slots).
 __global__ void verify_bf16_sum_exact_kernel(const __nv_bfloat16* dst, std::size_t n,
                                              std::size_t global_off, int ws, int* errors,
                                              std::size_t slice_len = 0,
@@ -79,9 +80,10 @@ __global__ void verify_bf16_sum_exact_kernel(const __nv_bfloat16* dst, std::size
   for (std::size_t i = tid; i < n; i += stride) {
     const std::size_t gidx = global_off + i;
     const std::size_t slice_id = (slice_len > 0) ? (gidx / slice_len) : 0u;
+    const float slot_pulse = ((gidx & 63u) == (slot_salt & 63u)) ? 0.0625f : 0.0f;
     const float exp = rank_sum + static_cast<float>(ws) *
-                                     (0.03125f * static_cast<float>((gidx + slot_salt) % 13u) +
-                                      0.0625f * static_cast<float>(slice_id));
+                                     (0.03125f * static_cast<float>(gidx % 13u) +
+                                      0.0625f * static_cast<float>(slice_id) + slot_pulse);
     if (bf16_bits(dst[i]) != bf16_bits(__float2bfloat16_rn(exp))) ++bad;
   }
   if (bad > 0) atomicAdd(errors, bad);
