@@ -227,17 +227,19 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
     const int iters = (bytes <= 65536) ? 200 : 30;
     const int ctas = (bytes >= (1u << 20)) ? 64 : (bytes >= 65536 ? 16 : 4);
 
-    // 1. NCCL Bidir Send+Recv (Eager — same mode as host-sequenced P2P kernels below)
-    const double nccl_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+    // 1. NCCL Bidir Send+Recv (pre-verify + time)
+    auto run_nccl = [&]() {
       NCCL_CHECK(ncclGroupStart());
       NCCL_CHECK(ncclSend(src_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
       NCCL_CHECK(ncclRecv(dst_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
       NCCL_CHECK(ncclGroupEnd());
-    });
-    verify_p2p("NCCL", bytes);
+    };
+    run_nccl();
+    verify_p2p("NCCL-pre", bytes);
+    const double nccl_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_nccl(); });
 
-    // 2. minicomm Put Bidir (Push to remote dst + signal + wait)
-    const double put_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+    // 2. minicomm Put Bidir (pre-verify + time)
+    auto run_put = [&]() {
       const std::uint64_t seq = sig_seq++;
       if (bytes <= 4096) {
         minicomm::P2PChannel ch{src_v.ptrs[rank], dst_v.ptrs[peer], &local_slots[0].value,
@@ -248,22 +250,26 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
         p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[0].value, seq);
       }
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[0].value, seq, kTimeoutNs);
-    });
-    verify_p2p("Put", bytes);
+    };
+    run_put();
+    verify_p2p("Put-pre", bytes);
+    const double put_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_put(); });
 
-    // 3. minicomm Get Bidir (Pull from remote src + ack)
-    const double get_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+    // 3. minicomm Get Bidir (pre-verify + time)
+    auto run_get = [&]() {
       const std::uint64_t seq = sig_seq++;
       p2p_get_kernel<<<ctas, 256, 0, stream>>>(dst_v.ptrs[rank], src_v.ptrs[peer], bytes);
       p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[1].value, seq);
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[1].value, seq, kTimeoutNs);
-    });
-    verify_p2p("Get", bytes);
+    };
+    run_get();
+    verify_p2p("Get-pre", bytes);
+    const double get_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_get(); });
 
-    // 4. minicomm LL16 Bidir (<= 16 KiB, with per-round ack to prevent fast-rank overwrite)
+    // 4. minicomm LL16 Bidir (<= 16 KiB, pre-verify + time)
     double ll_us = 0.0;
     if (bytes <= 16384) {
-      ll_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
+      auto run_ll = [&]() {
         const std::uint32_t f = ll_flag;
         ll_flag = minicomm::ll_next_flag(ll_flag);
         const std::uint64_t r = ll_round++;
@@ -271,8 +277,10 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
             static_cast<minicomm::LLPacket*>(ll_v.ptrs[peer]),
             static_cast<minicomm::LLPacket*>(ll_v.ptrs[rank]), &remote_slots[2].value,
             &local_slots[2].value, src_v.ptrs[rank], dst_v.ptrs[rank], bytes, f, r, kTimeoutNs);
-      });
-      verify_p2p("LL16", bytes);
+      };
+      run_ll();
+      verify_p2p("LL16-pre", bytes);
+      ll_us = time_op_us(boot, stream, warmup, iters, false, [&](int) { run_ll(); });
     }
 
     // Bidir total bytes moved across link = 2 * bytes
