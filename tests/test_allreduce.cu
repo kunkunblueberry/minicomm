@@ -170,22 +170,33 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
     }
   }
 
-  // 4) Frozen CUDA Graph mixing empty (count=0) + 1-shot fused (257) + 1-shot multi-CTA (20000).
-  // Use separate output buffers & verify ctrl2.gpu_seq advances by exactly 3*4 = 12 rounds.
+  // 4) Frozen CUDA Graph mixing empty (0) + fused (257) + multi-CTA (20000) for BOTH FP32 & BF16
+  // inside ONE single `res.freeze()` window (wrap +0) with independent outputs & seq +24 check!
   constexpr std::size_t kSmallCount = 257;
-  constexpr std::size_t kGraphCount = 20000;  // 80 KiB FP32 (> 64 KiB -> multi-CTA)
-  void* d_dst_small = nullptr;
+  constexpr std::size_t kGraphCount = 20000;  // 80 KiB FP32 / 40 KiB BF16 (> 8 KiB -> multi-CTA)
+  const int src_b_id = res.alloc_buffer(kGraphCount * sizeof(std::uint16_t));
+  const auto src_b = res.buffer_mem(src_b_id);
+  void *d_dst_small = nullptr, *d_bdst_small = nullptr, *d_bdst = nullptr;
   CUDA_OK(cudaMalloc(&d_dst_small, kSmallCount * sizeof(float)));
+  CUDA_OK(cudaMalloc(&d_bdst_small, kSmallCount * sizeof(std::uint16_t)));
+  CUDA_OK(cudaMalloc(&d_bdst, kGraphCount * sizeof(std::uint16_t)));
+
   std::vector<float> h_gin(kGraphCount);
-  for (std::size_t i = 0; i < kGraphCount; ++i) h_gin[i] = fp32_val(rank, i, 77);
+  std::vector<std::uint16_t> h_bgin(kGraphCount);
+  for (std::size_t i = 0; i < kGraphCount; ++i) {
+    h_gin[i] = fp32_val(rank, i, 77);
+    h_bgin[i] = bf16_val_bits(rank, i, 88);
+  }
   CUDA_OK(cudaMemcpy(src.ptrs[rank], h_gin.data(), kGraphCount * sizeof(float),
+                     cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMemcpy(src_b.ptrs[rank], h_bgin.data(), kGraphCount * sizeof(std::uint16_t),
                      cudaMemcpyHostToDevice));
 
   minicomm::ChannelCtrl h_c2_before{}, h_c2_after{};
   CUDA_OK(cudaMemcpy(&h_c2_before, ctrl2.ptrs[rank], sizeof(h_c2_before), cudaMemcpyDeviceToHost));
 
-  cudaGraph_t graph = nullptr;
-  cudaGraphExec_t graph_exec = nullptr;
+  cudaGraph_t graph = nullptr, bgr = nullptr;
+  cudaGraphExec_t graph_exec = nullptr, bge = nullptr;
   CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
   minicomm::launch_allreduce_1shot_fp32(g, ctrl2, src, d_dst, 0, stream, 0, kTimeoutNs);
   minicomm::launch_allreduce_1shot_fp32(g, ctrl2, src, d_dst_small, kSmallCount, stream, 0,
@@ -193,6 +204,15 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   minicomm::launch_allreduce_1shot_fp32(g, ctrl2, src, d_dst, kGraphCount, stream, 0, kTimeoutNs);
   CUDA_OK(cudaStreamEndCapture(stream, &graph));
   CUDA_OK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+
+  CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  minicomm::launch_allreduce_1shot_bf16(g, ctrl2, src_b, d_bdst, 0, stream, 0, kTimeoutNs);
+  minicomm::launch_allreduce_1shot_bf16(g, ctrl2, src_b, d_bdst_small, kSmallCount, stream, 0,
+                                       kTimeoutNs);
+  minicomm::launch_allreduce_1shot_bf16(g, ctrl2, src_b, d_bdst, kGraphCount, stream, 0,
+                                       kTimeoutNs);
+  CUDA_OK(cudaStreamEndCapture(stream, &bgr));
+  CUDA_OK(cudaGraphInstantiate(&bge, bgr, nullptr, nullptr, 0));
 
   res.freeze();
   const auto wb = minicomm::wrap_stats();
@@ -202,6 +222,11 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
     fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_dst),
                                            kGraphCount * sizeof(float), 0xA5u);
     CUDA_OK(cudaGraphLaunch(graph_exec, stream));
+    fill_u8_kernel<<<8, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_bdst_small),
+                                          kSmallCount * sizeof(std::uint16_t), 0xA5u);
+    fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(d_bdst),
+                                           kGraphCount * sizeof(std::uint16_t), 0xA5u);
+    CUDA_OK(cudaGraphLaunch(bge, stream));
   }
   const auto wa = minicomm::wrap_stats();
   minicomm::reset_runtime_freeze_for_test();
@@ -209,27 +234,42 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   CUDA_OK(cudaStreamSynchronize(stream));
 
   CUDA_OK(cudaMemcpy(&h_c2_after, ctrl2.ptrs[rank], sizeof(h_c2_after), cudaMemcpyDeviceToHost));
-  if (h_c2_after.gpu_seq.value != h_c2_before.gpu_seq.value + 12ULL) std::exit(10);
+  if (h_c2_after.gpu_seq.value != h_c2_before.gpu_seq.value + 24ULL) std::exit(10);
 
   std::vector<float> h_sout(kSmallCount), h_gout(kGraphCount);
+  std::vector<std::uint16_t> h_bsout(kSmallCount), h_bgout(kGraphCount);
   CUDA_OK(cudaMemcpy(h_sout.data(), d_dst_small, kSmallCount * sizeof(float),
                      cudaMemcpyDeviceToHost));
   CUDA_OK(cudaMemcpy(h_gout.data(), d_dst, kGraphCount * sizeof(float), cudaMemcpyDeviceToHost));
+  CUDA_OK(cudaMemcpy(h_bsout.data(), d_bdst_small, kSmallCount * sizeof(std::uint16_t),
+                     cudaMemcpyDeviceToHost));
+  CUDA_OK(cudaMemcpy(h_bgout.data(), d_bdst, kGraphCount * sizeof(std::uint16_t),
+                     cudaMemcpyDeviceToHost));
   for (std::size_t i = 0; i < kSmallCount; ++i) {
-    float exp = 0.0f;
-    for (int r = 0; r < world_size; ++r) exp += fp32_val(r, i, 77);
+    float exp = 0.0f, bacc = 0.0f;
+    for (int r = 0; r < world_size; ++r) {
+      exp += fp32_val(r, i, 77);
+      bacc += __bfloat162float(u16_to_bf16(bf16_val_bits(r, i, 88)));
+    }
     if (std::memcmp(&h_sout[i], &exp, sizeof(float)) != 0) std::exit(11);
+    if (h_bsout[i] != bf16_to_u16(__float2bfloat16_rn(bacc))) std::exit(14);
   }
   for (std::size_t i = 0; i < kGraphCount; ++i) {
-    float exp = 0.0f;
-    for (int r = 0; r < world_size; ++r) exp += fp32_val(r, i, 77);
+    float exp = 0.0f, bacc = 0.0f;
+    for (int r = 0; r < world_size; ++r) {
+      exp += fp32_val(r, i, 77);
+      bacc += __bfloat162float(u16_to_bf16(bf16_val_bits(r, i, 88)));
+    }
     if (std::memcmp(&h_gout[i], &exp, sizeof(float)) != 0) std::exit(9);
+    if (h_bgout[i] != bf16_to_u16(__float2bfloat16_rn(bacc))) std::exit(15);
   }
-
-  cudaFree(d_dst_small);
-
+  cudaGraphExecDestroy(bge);
+  cudaGraphDestroy(bgr);
   cudaGraphExecDestroy(graph_exec);
   cudaGraphDestroy(graph);
+  cudaFree(d_bdst);
+  cudaFree(d_bdst_small);
+  cudaFree(d_dst_small);
   cudaFree(d_dst);
   cudaStreamDestroy(stream);
   res.destroy();
@@ -237,7 +277,7 @@ void run_rank(int rank, int world_size, int gpu_offset, const std::string& uds) 
   if (rank == 0) {
     std::printf(
         "[allreduce] PASS (W=%d, FP32+BF16 %zu counts + slow-rank + max_ctas=1/2 + depth=1 + "
-        "4x frozen mixed-empty Graph, wrap +0)\n",
+        "FP32&BF16 4x frozen mixed-empty Graph, wrap +0)\n",
         world_size, sizeof(counts) / sizeof(counts[0]));
     std::fflush(stdout);
   }

@@ -161,26 +161,53 @@ double time_op_us(minicomm::Bootstrap& boot, cudaStream_t stream, int warmup, in
   return max_rank_us(boot, my_us);
 }
 
+__global__ void fill_p2p_pattern_kernel(std::uint8_t* dst, std::size_t n, int rank) {
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    dst[i] = static_cast<std::uint8_t>((static_cast<std::size_t>(rank) * 37u + i * 13u + 5u) & 0xFFu);
+  }
+}
+__global__ void verify_p2p_pattern_kernel(const std::uint8_t* dst, std::size_t n, int peer, int* errs) {
+  int bad = 0;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    if (dst[i] != static_cast<std::uint8_t>((static_cast<std::size_t>(peer) * 37u + i * 13u + 5u) & 0xFFu)) ++bad;
+  }
+  if (bad > 0) atomicAdd(errs, bad);
+}
+
 void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap& boot,
                     ncclComm_t nccl_comm, cudaStream_t stream) {
   const int peer = 1 - rank;
-  const int src_id = res.alloc_buffer(kMaxP2pBytes);
-  const int dst_id = res.alloc_buffer(kMaxP2pBytes);
+  const int src_id = res.alloc_buffer(kMaxP2pBytes), dst_id = res.alloc_buffer(kMaxP2pBytes);
   const int ctrl_id = res.alloc_buffer(8 * sizeof(minicomm::SignalSlot));
-  const std::size_t ll_cap = minicomm::ll_buffer_bytes(16384);
-  const int ll_id = res.alloc_buffer(ll_cap);
-
-  const auto src_v = res.buffer_view(src_id);
-  const auto dst_v = res.buffer_view(dst_id);
-  const auto ctrl_v = res.buffer_view(ctrl_id);
-  const auto ll_v = res.buffer_view(ll_id);
-
-  CUDA_CHECK(cudaMemsetAsync(src_v.ptrs[rank], 0x2A + rank, kMaxP2pBytes, stream));
+  const int ll_id = res.alloc_buffer(minicomm::ll_buffer_bytes(16384));
+  const auto src_v = res.buffer_view(src_id), dst_v = res.buffer_view(dst_id);
+  const auto ctrl_v = res.buffer_view(ctrl_id), ll_v = res.buffer_view(ll_id);
+  int* d_p2p_err = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_p2p_err, sizeof(int)));
+  fill_p2p_pattern_kernel<<<64, 256, 0, stream>>>(static_cast<std::uint8_t*>(src_v.ptrs[rank]),
+                                                  kMaxP2pBytes, rank);
   CUDA_CHECK(cudaMemsetAsync(dst_v.ptrs[rank], 0x00, kMaxP2pBytes, stream));
   CUDA_CHECK(cudaMemsetAsync(ctrl_v.ptrs[rank], 0x00, ctrl_v.bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(ll_v.ptrs[rank], 0x00, ll_v.bytes, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   boot.barrier();
+  auto verify_p2p = [&](const char* tag, std::size_t bytes) {
+    CUDA_CHECK(cudaMemsetAsync(d_p2p_err, 0, sizeof(int), stream));
+    verify_p2p_pattern_kernel<<<64, 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(dst_v.ptrs[rank]), bytes, peer, d_p2p_err);
+    int h_err = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h_err, d_p2p_err, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (h_err != 0) {
+      std::fprintf(stderr, "[bench] P2P %s FAIL rank=%d bytes=%zu errs=%d\n", tag, rank, bytes, h_err);
+      std::exit(4);
+    }
+    CUDA_CHECK(cudaMemsetAsync(dst_v.ptrs[rank], 0xA5, bytes, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    boot.barrier();
+  };
 
   auto* local_slots = static_cast<minicomm::SignalSlot*>(ctrl_v.ptrs[rank]);
   auto* remote_slots = static_cast<minicomm::SignalSlot*>(ctrl_v.ptrs[peer]);
@@ -207,6 +234,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       NCCL_CHECK(ncclRecv(dst_v.ptrs[rank], bytes, ncclUint8, peer, nccl_comm, stream));
       NCCL_CHECK(ncclGroupEnd());
     });
+    verify_p2p("NCCL", bytes);
 
     // 2. minicomm Put Bidir (Push to remote dst + signal + wait)
     const double put_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
@@ -221,6 +249,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       }
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[0].value, seq, kTimeoutNs);
     });
+    verify_p2p("Put", bytes);
 
     // 3. minicomm Get Bidir (Pull from remote src + ack)
     const double get_us = time_op_us(boot, stream, warmup, iters, false, [&](int) {
@@ -229,6 +258,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       p2p_signal_kernel<<<1, 1, 0, stream>>>(&remote_slots[1].value, seq);
       p2p_wait_kernel<<<1, 1, 0, stream>>>(&local_slots[1].value, seq, kTimeoutNs);
     });
+    verify_p2p("Get", bytes);
 
     // 4. minicomm LL16 Bidir (<= 16 KiB, with per-round ack to prevent fast-rank overwrite)
     double ll_us = 0.0;
@@ -242,6 +272,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
             static_cast<minicomm::LLPacket*>(ll_v.ptrs[rank]), &remote_slots[2].value,
             &local_slots[2].value, src_v.ptrs[rank], dst_v.ptrs[rank], bytes, f, r, kTimeoutNs);
       });
+      verify_p2p("LL16", bytes);
     }
 
     // Bidir total bytes moved across link = 2 * bytes
@@ -253,6 +284,7 @@ void bench_p2p_2gpu(int rank, minicomm::CommResources& res, minicomm::Bootstrap&
       std::fflush(stdout);
     }
   }
+  CUDA_CHECK(cudaFree(d_p2p_err));
 }
 
 void bench_all_to_all(int rank, int world_size, minicomm::CommResources& res,
