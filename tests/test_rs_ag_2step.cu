@@ -218,25 +218,43 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
     if (std::memcmp(&h_d1_out[i], &exp, sizeof(float)) != 0) std::exit(14);
   }
 
-  // Frozen CUDA Graph using auto-dispatch `launch_allreduce_fp32` (small 1-shot + large >1MiB 2-step)
-  // into two separate IPC dst buffers so both outputs are verified independently!
+  // Frozen CUDA Graph using auto-dispatch for BOTH FP32 & BF16 (small 1-shot + large >1MiB 2-step)
+  // inside ONE single `res.freeze()` window with independent IPC dst buffers!
   constexpr std::size_t kSmallC = 256;
-  constexpr std::size_t kBigC = 393216;  // 1.5 MiB (> 1 MiB -> 2-step on W>2, 1-shot on W<=2)
+  constexpr std::size_t kBigC = 393216;  // 1.5 MiB FP32
+  constexpr std::size_t kBigB = 786432;  // 1.5 MiB BF16
   const int dst_s_id = res.alloc_buffer(kSmallC * sizeof(float));
+  const int src_b_id = res.alloc_buffer(kBigB * sizeof(std::uint16_t));
+  const int dst_bs_id = res.alloc_buffer(kSmallC * sizeof(std::uint16_t));
+  const int dst_b_id = res.alloc_buffer(kBigB * sizeof(std::uint16_t));
   const auto dst_small = res.buffer_mem(dst_s_id);
+  const auto src_b = res.buffer_mem(src_b_id);
+  const auto dst_bs = res.buffer_mem(dst_bs_id);
+  const auto dst_b = res.buffer_mem(dst_b_id);
+
   std::vector<float> hin(kBigC);
+  std::vector<std::uint16_t> bhin(kBigB);
   for (std::size_t i = 0; i < kBigC; ++i) hin[i] = fp32_val(g.rank, i, 99);
+  for (std::size_t i = 0; i < kBigB; ++i) bhin[i] = bf16_val_bits(g.rank, i, 101);
   CUDA_OK(cudaMemcpy(src.ptrs[g.rank], hin.data(), kBigC * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMemcpy(src_b.ptrs[g.rank], bhin.data(), kBigB * sizeof(std::uint16_t),
+                     cudaMemcpyHostToDevice));
   minicomm::ChannelCtrl h_c2_b{}, h_c2_a{};
   CUDA_OK(cudaMemcpy(&h_c2_b, ctrl2.ptrs[g.rank], sizeof(h_c2_b), cudaMemcpyDeviceToHost));
 
-  cudaGraph_t gr = nullptr;
-  cudaGraphExec_t ge = nullptr;
+  cudaGraph_t gr = nullptr, bgr = nullptr;
+  cudaGraphExec_t ge = nullptr, bge = nullptr;
   CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
   minicomm::launch_allreduce_fp32(g, ctrl2, src, dst_small, kSmallC, stream, 0, kTimeoutNs);
   minicomm::launch_allreduce_fp32(g, ctrl2, src, dst, kBigC, stream, 0, kTimeoutNs);
   CUDA_OK(cudaStreamEndCapture(stream, &gr));
   CUDA_OK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+
+  CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  minicomm::launch_allreduce_bf16(g, ctrl2, src_b, dst_bs, kSmallC, stream, 0, kTimeoutNs);
+  minicomm::launch_allreduce_bf16(g, ctrl2, src_b, dst_b, kBigB, stream, 0, kTimeoutNs);
+  CUDA_OK(cudaStreamEndCapture(stream, &bgr));
+  CUDA_OK(cudaGraphInstantiate(&bge, bgr, nullptr, nullptr, 0));
 
   res.freeze();
   const auto wb = minicomm::wrap_stats();
@@ -246,6 +264,11 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
     fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(dst.ptrs[g.rank]),
                                            kBigC * sizeof(float), 0xA5u);
     CUDA_OK(cudaGraphLaunch(ge, stream));
+    fill_u8_kernel<<<8, 256, 0, stream>>>(static_cast<std::uint8_t*>(dst_bs.ptrs[g.rank]),
+                                          kSmallC * sizeof(std::uint16_t), 0xA5u);
+    fill_u8_kernel<<<32, 256, 0, stream>>>(static_cast<std::uint8_t*>(dst_b.ptrs[g.rank]),
+                                           kBigB * sizeof(std::uint16_t), 0xA5u);
+    CUDA_OK(cudaGraphLaunch(bge, stream));
   }
   const auto wa = minicomm::wrap_stats();
   minicomm::reset_runtime_freeze_for_test();
@@ -253,23 +276,39 @@ void test_2step_and_auto(const minicomm::CommGroup& g, const minicomm::PeerCtrl&
   CUDA_OK(cudaStreamSynchronize(stream));
 
   CUDA_OK(cudaMemcpy(&h_c2_a, ctrl2.ptrs[g.rank], sizeof(h_c2_a), cudaMemcpyDeviceToHost));
-  const std::uint64_t exp_delta = 3ULL * ((g.world_size > 2) ? 3ULL : 2ULL);
+  const std::uint64_t exp_delta = 6ULL * ((g.world_size > 2) ? 3ULL : 2ULL);
   if (h_c2_a.gpu_seq.value != h_c2_b.gpu_seq.value + exp_delta) std::exit(12);
 
   std::vector<float> hsout(kSmallC), hout(kBigC);
+  std::vector<std::uint16_t> bhsout(kSmallC), bhout(kBigB);
   CUDA_OK(cudaMemcpy(hsout.data(), dst_small.ptrs[g.rank], kSmallC * sizeof(float),
                      cudaMemcpyDeviceToHost));
   CUDA_OK(cudaMemcpy(hout.data(), dst.ptrs[g.rank], kBigC * sizeof(float), cudaMemcpyDeviceToHost));
+  CUDA_OK(cudaMemcpy(bhsout.data(), dst_bs.ptrs[g.rank], kSmallC * sizeof(std::uint16_t),
+                     cudaMemcpyDeviceToHost));
+  CUDA_OK(cudaMemcpy(bhout.data(), dst_b.ptrs[g.rank], kBigB * sizeof(std::uint16_t),
+                     cudaMemcpyDeviceToHost));
   for (std::size_t i = 0; i < kSmallC; ++i) {
-    float exp = 0.0f;
-    for (int r = 0; r < g.world_size; ++r) exp += fp32_val(r, i, 99);
+    float exp = 0.0f, bacc = 0.0f;
+    for (int r = 0; r < g.world_size; ++r) {
+      exp += fp32_val(r, i, 99);
+      bacc += __bfloat162float(u16_to_bf16(bf16_val_bits(r, i, 101)));
+    }
     if (std::memcmp(&hsout[i], &exp, sizeof(float)) != 0) std::exit(15);
+    if (bhsout[i] != bf16_to_u16(__float2bfloat16_rn(bacc))) std::exit(18);
   }
   for (std::size_t i = 0; i < kBigC; ++i) {
     float exp = 0.0f;
     for (int r = 0; r < g.world_size; ++r) exp += fp32_val(r, i, 99);
     if (std::memcmp(&hout[i], &exp, sizeof(float)) != 0) std::exit(13);
   }
+  for (std::size_t i = 0; i < kBigB; ++i) {
+    float bacc = 0.0f;
+    for (int r = 0; r < g.world_size; ++r) bacc += __bfloat162float(u16_to_bf16(bf16_val_bits(r, i, 101)));
+    if (bhout[i] != bf16_to_u16(__float2bfloat16_rn(bacc))) std::exit(19);
+  }
+  cudaGraphExecDestroy(bge);
+  cudaGraphDestroy(bgr);
   cudaGraphExecDestroy(ge);
   cudaGraphDestroy(gr);
 }
