@@ -20,7 +20,7 @@
 5. **实机验证计划**：
    - 覆盖 `depth=1/2`、`W=1/2/3/4/8`、慢卡延迟、非整除尾长、混合空轮次冻结 Graph、别名/越界/非法预算 `SIGABRT` 负测，`lyx` 全量 CTest 与 `compute-sanitizer memcheck --target-processes all`（`0 errors`）。
 6. **显式自爆与预算护栏**：
-   - 容量乘法溢出、地址回绕、16B/128B 未对齐、区间重叠、`max_ctas < 0 || max_ctas > 65535` 在发射前 `abort()`；`gpu_seq == UINT64_MAX` 或等待超时触发 `__trap()`；`max_ctas == 0` 默认 `96`，支持 `max_ctas < W` 的全局 grid-stride 调度。
+   - 容量乘法溢出、地址回绕、16B/128B 未对齐、区间重叠、`max_ctas < 0 || max_ctas > 65535` 在发射前 `abort()`；`gpu_seq == UINT64_MAX` 或等待超时触发 `__trap()`；`max_ctas == 0` 默认 `32`（配合 4x ILP + 512 线程/CTA 在低 SM 占用下打满 NVLink），支持 `max_ctas < W` 的全局 grid-stride 调度。
 
 ## 3. 3-PR 演进拆解
 - **PR #25**：`allreduce.cuh` 1-shot Direct Pull `AllReduce`（FP32/BF16）+ `test_allreduce.cu`。

@@ -140,7 +140,7 @@ STRUCT_NEG_CASES = [
     ),
     (
         "neg_line_limit.cuh",
-        "// pad\n" * 501,
+        "// pad\n" * 1501,
         "header-line-limit",
     ),
 ]

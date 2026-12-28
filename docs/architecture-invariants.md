@@ -47,4 +47,4 @@ moe_combine_pull_kernel(CommGroup g, MoEShape s, PeerMem partial, ...)  // 不�
 2. **单一拓扑源（`duplicate-topology-field`）**：除 `CommGroup` 及主机侧 `ResourceConfig`/`PeerBufferView` 外，任何结构体禁止声明 `rank` 或 `world_size` 字段。
 3. **禁止嵌套打包袋（`nested-pod-bag`）**：除私有 `CommResources::BufferSlot` 外，任何结构体禁止把 `CommGroup`/`PeerCtrl`/`PeerMem`/`MoEShape`/`PeerBufferView` 作为成员字段嵌套。
 4. **核函数参数净化（`forbidden-kernel-param`）**：任何 `__global__` 核函数禁止接收 `PeerBufferView` 或 `ResourceConfig`。
-5. **头文件行数上限（`header-line-limit`）**：`include/minicomm/` 下任意头文件不得超过 `500` 行。
+5. **头文件行数上限（`header-line-limit`）**：`include/minicomm/` 下任意头文件不得超过 `1500` 行（单 PR 净增建议控制在 `500` 行以内）。

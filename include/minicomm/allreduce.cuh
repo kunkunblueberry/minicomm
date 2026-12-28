@@ -73,9 +73,47 @@ __host__ __device__ __forceinline__ void allreduce_slice_bounds(std::size_t coun
   *out_start = s; *out_len = (want < avail) ? want : avail;
 }
 
+__device__ __forceinline__ void accum_fp32_vec4(float acc[4], const uint4& raw) {
+  float f[4];
+  std::memcpy(f, &raw, sizeof(f));
+  acc[0] += f[0];
+  acc[1] += f[1];
+  acc[2] += f[2];
+  acc[3] += f[3];
+}
+
+__device__ __forceinline__ uint4 pack_fp32_vec4(const float acc[4]) {
+  uint4 out{};
+  std::memcpy(&out, acc, sizeof(out));
+  return out;
+}
+
+__device__ __forceinline__ void accum_bf16_vec8(float acc[8], const uint4& raw) {
+  __nv_bfloat162 b2[4];
+  std::memcpy(b2, &raw, sizeof(b2));
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f2 = __bfloat1622float2(b2[j]);
+    acc[j * 2] += f2.x;
+    acc[j * 2 + 1] += f2.y;
+  }
+}
+
+__device__ __forceinline__ uint4 pack_bf16_vec8(const float acc[8]) {
+  __nv_bfloat162 ob2[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    ob2[j] = __float22bfloat162_rn(make_float2(acc[j * 2], acc[j * 2 + 1]));
+  }
+  uint4 out{};
+  std::memcpy(&out, ob2, sizeof(out));
+  return out;
+}
+
 // Deterministic rank-order (0..W-1) FP32 accumulation of `[src_elem_off, src_elem_off + count)`
-// from every peer into `dst[0..count)`. Uses 16B uint4 vector path when `src_elem_off` is V-aligned.
-template <typename T>
+// from every peer into `dst[0..count)`. When `kUnroll4` is true, issues 4 independent 16B loads
+// per thread per peer before accumulating to saturate NVLink latency at low CTA counts.
+template <typename T, bool kUnroll4 = true>
 __device__ __forceinline__ void allreduce_reduce_range(const CommGroup& g, const PeerMem& src,
                                                        std::size_t src_elem_off,
                                                        void* __restrict__ dst, std::size_t count,
@@ -90,42 +128,63 @@ __device__ __forceinline__ void allreduce_reduce_range(const CommGroup& g, const
     const std::size_t tail = count % kV;
     const std::size_t src_g_off = src_elem_off / kV;
     auto* __restrict__ dst4 = static_cast<uint4*>(dst);
-    for (std::size_t idx = tid; idx < full_g; idx += nthreads) {
-      if constexpr (sizeof(T) == 4) {
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int r = 0; r < ws; ++r) {
-          const uint4 raw = static_cast<const uint4*>(src.ptrs[r])[src_g_off + idx];
-          float f[4];
-          std::memcpy(f, &raw, sizeof(f));
-          acc[0] += f[0];
-          acc[1] += f[1];
-          acc[2] += f[2];
-          acc[3] += f[3];
-        }
-        uint4 out{};
-        std::memcpy(&out, acc, sizeof(out));
-        dst4[idx] = out;
-      } else {
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int r = 0; r < ws; ++r) {
-          const uint4 raw = static_cast<const uint4*>(src.ptrs[r])[src_g_off + idx];
-          __nv_bfloat162 b2[4];
-          std::memcpy(b2, &raw, sizeof(b2));
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const float2 f2 = __bfloat1622float2(b2[j]);
-            acc[j * 2] += f2.x;
-            acc[j * 2 + 1] += f2.y;
+    std::size_t idx = tid;
+    if constexpr (kUnroll4) {
+      const std::size_t s2 = nthreads * 2u;
+      const std::size_t s3 = nthreads * 3u;
+      const std::size_t s4_step = nthreads * 4u;
+      const std::size_t limit4 = (full_g > s3) ? (full_g - s3) : 0u;
+      for (; idx < limit4; idx += s4_step) {
+        if constexpr (sizeof(T) == 4) {
+          float acc0[4] = {}, acc1[4] = {}, acc2[4] = {}, acc3[4] = {};
+          for (int r = 0; r < ws; ++r) {
+            const auto* __restrict__ src4 = static_cast<const uint4*>(src.ptrs[r]) + src_g_off;
+            const uint4 raw0 = src4[idx];
+            const uint4 raw1 = src4[idx + nthreads];
+            const uint4 raw2 = src4[idx + s2];
+            const uint4 raw3 = src4[idx + s3];
+            accum_fp32_vec4(acc0, raw0);
+            accum_fp32_vec4(acc1, raw1);
+            accum_fp32_vec4(acc2, raw2);
+            accum_fp32_vec4(acc3, raw3);
           }
+          dst4[idx] = pack_fp32_vec4(acc0);
+          dst4[idx + nthreads] = pack_fp32_vec4(acc1);
+          dst4[idx + s2] = pack_fp32_vec4(acc2);
+          dst4[idx + s3] = pack_fp32_vec4(acc3);
+        } else {
+          float acc0[8] = {}, acc1[8] = {}, acc2[8] = {}, acc3[8] = {};
+          for (int r = 0; r < ws; ++r) {
+            const auto* __restrict__ src4 = static_cast<const uint4*>(src.ptrs[r]) + src_g_off;
+            const uint4 raw0 = src4[idx];
+            const uint4 raw1 = src4[idx + nthreads];
+            const uint4 raw2 = src4[idx + s2];
+            const uint4 raw3 = src4[idx + s3];
+            accum_bf16_vec8(acc0, raw0);
+            accum_bf16_vec8(acc1, raw1);
+            accum_bf16_vec8(acc2, raw2);
+            accum_bf16_vec8(acc3, raw3);
+          }
+          dst4[idx] = pack_bf16_vec8(acc0);
+          dst4[idx + nthreads] = pack_bf16_vec8(acc1);
+          dst4[idx + s2] = pack_bf16_vec8(acc2);
+          dst4[idx + s3] = pack_bf16_vec8(acc3);
         }
-        __nv_bfloat162 ob2[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          ob2[j] = __float22bfloat162_rn(make_float2(acc[j * 2], acc[j * 2 + 1]));
+      }
+    }
+    for (; idx < full_g; idx += nthreads) {
+      if constexpr (sizeof(T) == 4) {
+        float acc[4] = {};
+        for (int r = 0; r < ws; ++r) {
+          accum_fp32_vec4(acc, static_cast<const uint4*>(src.ptrs[r])[src_g_off + idx]);
         }
-        uint4 out{};
-        std::memcpy(&out, ob2, sizeof(out));
-        dst4[idx] = out;
+        dst4[idx] = pack_fp32_vec4(acc);
+      } else {
+        float acc[8] = {};
+        for (int r = 0; r < ws; ++r) {
+          accum_bf16_vec8(acc, static_cast<const uint4*>(src.ptrs[r])[src_g_off + idx]);
+        }
+        dst4[idx] = pack_bf16_vec8(acc);
       }
     }
     if (tail > 0 && tid == 0) {
@@ -169,7 +228,7 @@ __global__ inline void allreduce_1shot_fused_kernel(CommGroup g, PeerCtrl ctrl, 
   }
   allreduce_ready_cta(g, ctrl, timeout_ns);
   __syncthreads();
-  allreduce_reduce_range<T>(g, src, 0u, dst, count, threadIdx.x, blockDim.x);
+  allreduce_reduce_range<T, false>(g, src, 0u, dst, count, threadIdx.x, blockDim.x);
   __syncthreads();
   allreduce_ack_cta(g, ctrl, timeout_ns);
 }
@@ -292,7 +351,7 @@ inline int resolve_max_ctas(int max_ctas) noexcept {
     std::fflush(stderr);
     std::abort();
   }
-  return (max_ctas == 0) ? 96 : max_ctas;
+  return (max_ctas == 0) ? 32 : max_ctas;
 }
 
 template <typename T>
@@ -315,10 +374,12 @@ inline void launch_allreduce_1shot_impl(const CommGroup& g, const PeerCtrl& ctrl
     return;
   }
   constexpr std::size_t kV = 16u / sizeof(T);
-  const std::size_t need = ((count + kV - 1u) / kV + 255u) / 256u;
+  const std::size_t threads = (bytes >= 524288u) ? 512u : 256u;
+  const std::size_t need = ((count + kV - 1u) / kV + (threads - 1u)) / threads;
   const int grid = (need < static_cast<std::size_t>(eff_ctas)) ? static_cast<int>(need) : eff_ctas;
   if (g.world_size > 1) allreduce_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
-  allreduce_reduce_range_kernel<T><<<grid, 256, 0, stream>>>(g, src, 0u, dst, count);
+  allreduce_reduce_range_kernel<T><<<grid, static_cast<unsigned>(threads), 0, stream>>>(
+      g, src, 0u, dst, count);
   allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
 }
 
@@ -340,9 +401,11 @@ inline void launch_reduce_scatter_impl(const CommGroup& g, const PeerCtrl& ctrl,
 
   if (g.world_size > 1) allreduce_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
   if (recv_count > 0) {
-    const std::size_t need = (recv_count + 255u) / 256u;
+    constexpr std::size_t kV = 16u / sizeof(T);
+    const std::size_t threads = (recv_bytes >= 524288u) ? 512u : 256u;
+    const std::size_t need = ((recv_count + kV - 1u) / kV + (threads - 1u)) / threads;
     const int grid = (need < static_cast<std::size_t>(eff_ctas)) ? static_cast<int>(need) : eff_ctas;
-    allreduce_reduce_range_kernel<T><<<grid, 256, 0, stream>>>(
+    allreduce_reduce_range_kernel<T><<<grid, static_cast<unsigned>(threads), 0, stream>>>(
         g, src, static_cast<std::size_t>(g.rank) * recv_count, dst, recv_count);
   }
   allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
@@ -411,10 +474,12 @@ inline void launch_allreduce_2step_impl(const CommGroup& g, const PeerCtrl& ctrl
   if (g.world_size > 1) allreduce_ready_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
   if (my_len > 0) {
     constexpr std::size_t kV = 16u / sizeof(T);
-    const std::size_t need = ((my_len + kV - 1u) / kV + 255u) / 256u;
+    const std::size_t threads = (my_len * sizeof(T) >= 524288u) ? 512u : 256u;
+    const std::size_t need = ((my_len + kV - 1u) / kV + (threads - 1u)) / threads;
     const int grid = (need < static_cast<std::size_t>(eff_ctas)) ? static_cast<int>(need) : eff_ctas;
     auto* my_dst = static_cast<std::uint8_t*>(dst.ptrs[g.rank]) + my_start * sizeof(T);
-    allreduce_reduce_range_kernel<T><<<grid, 256, 0, stream>>>(g, src, my_start, my_dst, my_len);
+    allreduce_reduce_range_kernel<T><<<grid, static_cast<unsigned>(threads), 0, stream>>>(
+        g, src, my_start, my_dst, my_len);
   }
   allreduce_ack_kernel<<<1, 32, 0, stream>>>(g, ctrl, timeout_ns);
 

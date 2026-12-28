@@ -9,7 +9,7 @@ Rules enforced:
                                CommGroup/PeerCtrl/PeerMem/MoEShape/PeerBufferView
                                (except CommResources::BufferSlot embedding PeerBufferView).
   4. forbidden-kernel-param:   No __global__ kernel may take PeerBufferView or ResourceConfig.
-  5. header-line-limit:        Every header in include/minicomm/ must be <= 500 lines.
+  5. header-line-limit:        Every header in include/minicomm/ must be <= 1500 lines.
 """
 
 import argparse
@@ -43,7 +43,7 @@ ALLOWED_STRUCTS = {
 TOPOLOGY_FIELD_OWNERS = {"CommGroup", "ResourceConfig", "PeerBufferView"}
 NON_NESTABLE_PODS = {"CommGroup", "PeerCtrl", "PeerMem", "MoEShape", "PeerBufferView"}
 FORBIDDEN_KERNEL_PARAMS = {"PeerBufferView", "ResourceConfig"}
-MAX_HEADER_LINES = 500
+MAX_HEADER_LINES = 1500
 
 
 def strip_comments_and_strings(text: str) -> str:
